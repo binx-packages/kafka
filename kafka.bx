@@ -915,14 +915,13 @@ private fn frame_request(api: Int, version: Int, serial: Int, client: String, bo
   w.int32(serial)
   w.nullable_string(client)
   w.tags(is_flexible(api, version))
-  w.raw(body)
   var framed = w.out
-  let size = framed.len() - 4
+  let size = framed.len() - 4 + body.len()
   framed[0] = (size >> 24) & 255
   framed[1] = (size >> 16) & 255
   framed[2] = (size >> 8) & 255
   framed[3] = size & 255
-  Bytes.from_list(framed) ?? "".to_bytes()
+  (Bytes.from_list(framed) ?? "".to_bytes()) + body
 }
 
 /*
@@ -958,31 +957,11 @@ private fn read_frame(link: Link, timeout_ms: Int) -> Bytes! {
     }
   }
 
-  let whole = join(parts)
+  let whole = wire.join(parts)
   whole.slice(4, need + 4)
 }
 
 // Bytes joined two by two.
-private fn join(parts: List[Bytes]) -> Bytes {
-  if parts.len() == 0 {
-    return "".to_bytes()
-  }
-  var level = parts
-  while level.len() > 1 {
-    var next: List[Bytes] = []
-    var i = 0
-    while i + 1 < level.len() {
-      next.push(level[i] + level[i + 1])
-      i += 2
-    }
-    if i < level.len() {
-      next.push(level[i])
-    }
-    level = next
-  }
-  level[0]
-}
-
 // ---------------------------------------------------------------- logging in: SASL
 
 /*

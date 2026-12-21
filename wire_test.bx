@@ -251,3 +251,23 @@ fn test_keys_land_where_java_puts_them() {
   assert(p >= 0 and p < 6)
   assert_eq(wire.key_partition("".to_bytes(), 3), (wire.murmur2("".to_bytes()) & 2147483647) % 3)
 }
+
+fn test_big_parts_are_kept_whole() {
+  var big: List[Int] = []
+  for i in 0..600 {
+    big.push(i & 255)
+  }
+  let chunk = Bytes.from_list(big) ?? "".to_bytes()
+  var w = wire.writer()
+  w.int8(7)
+  w.raw(chunk)
+  w.int8(9)
+  w.raw(chunk)
+  assert_eq(w.len(), 1202)
+  let b = w.done()
+  assert_eq(b.len(), 1202)
+  assert_eq(b.byte(0), 7)
+  assert_eq(b.byte(1 + 599), 599 & 255)
+  assert_eq(b.byte(601), 9)
+  assert_eq(b.byte(1201), 599 & 255)
+}

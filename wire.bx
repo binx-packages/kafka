@@ -17,7 +17,10 @@
 // ================================================================ the writer
 
 type Writer {
+  // The bytes so far: small ones one by one, big ones (a record batch)
+  // kept whole in `parts`, so they're copied once, when it's done.
   out: List[Int] = []
+  parts: List[Bytes] = []
 
   var fn int8(self, n: Int) {
     self.out.push(n & 255)
@@ -65,6 +68,12 @@ type Writer {
   }
 
   var fn raw(self, b: Bytes) {
+    if b.len() >= BIG {
+      self.parts.push(Bytes.from_list(self.out) ?? "".to_bytes())
+      self.parts.push(b)
+      self.out = []
+      return
+    }
     for i in 0..b.len() {
       self.out.push(b.byte(i))
     }
@@ -153,12 +162,49 @@ type Writer {
   }
 
   fn len(self) -> Int {
-    self.out.len()
+    var n = self.out.len()
+    for p in self.parts {
+      n += p.len()
+    }
+    n
   }
 
   fn done(self) -> Bytes {
-    Bytes.from_list(self.out) ?? "".to_bytes()
+    let last = Bytes.from_list(self.out) ?? "".to_bytes()
+    if self.parts.len() == 0 {
+      return last
+    }
+    var all = self.parts
+    all.push(last)
+    join(all)
   }
+}
+
+// Bytes this long or longer are kept whole by a Writer.
+let BIG = 512
+
+/*
+  Parts joined two by two: n log n copies, where one after another would
+  be n².
+*/
+fn join(parts: List[Bytes]) -> Bytes {
+  if parts.len() == 0 {
+    return "".to_bytes()
+  }
+  var level = parts
+  while level.len() > 1 {
+    var next: List[Bytes] = []
+    var i = 0
+    while i + 1 < level.len() {
+      next.push(level[i] + level[i + 1])
+      i += 2
+    }
+    if i < level.len() {
+      next.push(level[i])
+    }
+    level = next
+  }
+  level[0]
 }
 
 fn writer() -> Writer {

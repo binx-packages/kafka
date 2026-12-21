@@ -323,6 +323,6 @@ fn test_broken_old_messages() -> ! {
 }
 
 fn test_parts_are_joined_two_by_two() {
-  assert_eq(kafka.join([]).len(), 0)
-  assert_eq(kafka.join(["a".to_bytes(), "b".to_bytes(), "c".to_bytes()]).to_string() ?? "", "abc")
+  assert_eq(wire.join([]).len(), 0)
+  assert_eq(wire.join(["a".to_bytes(), "b".to_bytes(), "c".to_bytes()]).to_string() ?? "", "abc")
 }
