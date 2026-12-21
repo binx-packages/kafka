@@ -1,0 +1,376 @@
+/*
+  Producing to a real broker: where records go (each partitioner), what
+  comes back (offsets, times), acks, idempotence, batches, linger,
+  compression, and what other clients (rpk) read of it.
+*/
+
+import command
+import crypto
+import kafka
+import time
+import wire
+
+let BROKER = "127.0.0.1:21092"
+
+fn unique(prefix: String) -> String {
+  "{prefix}-{crypto.random_bytes(4).hex()}"
+}
+
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn produced_kind(p: kafka.Produced!) -> String {
+  match p {
+    ok(_v) -> "ok"
+    err(e) -> kind_name(e.kind)
+  }
+}
+
+fn make_topic(c: kafka.Client, partitions: Int) -> String! {
+  let name = unique("deliveries")
+  kafka.create_topic(c, kafka.topic(name, partitions, 1))?
+  name
+}
+
+// Every record of a topic, read from the start: "partition:offset:value".
+fn read_all(c: kafka.Client, name: String, expected: Int) -> List[kafka.Record]! {
+  let cons = kafka.consume_topics(c, [name])?
+  var out: List[kafka.Record] = []
+  var tries = 0
+  while out.len() < expected and tries < 40 {
+    for r in cons.poll()? {
+      out.push(r)
+    }
+    tries += 1
+  }
+  cons.close()
+  out
+}
+
+// ================================================================ where records go
+
+fn test_a_record_comes_back_with_where_it_went() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]))?
+  let name = make_topic(c, 3)?
+  let before = time.now_ms()
+  let p = c.produce(kafka.record(name, "montreal", "colis 1"))?
+  assert_eq(p.topic, name)
+  assert_eq(p.partition, wire.key_partition("montreal".to_bytes(), 3))
+  assert_eq(p.offset, 0)
+  assert(p.timestamp >= before - 1_000, "a time of {p.timestamp}")
+
+  let again = c.produce(kafka.record(name, "montreal", "colis 2"))?
+  assert_eq(again.partition, p.partition)
+  assert_eq(again.offset, 1)
+
+  let chosen = c.produce(kafka.record(name, "montreal", "colis 3").to_partition(2).at(1_700_000_000_000))?
+  assert_eq(chosen.partition, 2)
+  c.close()
+}
+
+fn test_headers_keys_and_times_reach_the_broker() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]))?
+  let name = make_topic(c, 1)?
+  c.produce(kafka.record(name, "laval", "colis 7").with_header("city", "Laval").with_header_bytes("none", none).at(1_700_000_000_123))?
+  c.produce(kafka.record_bytes(name, none, none))?
+  let got = read_all(c, name, 2)?
+  assert_eq(got.len(), 2)
+  assert_eq(got[0].key_text(), "laval")
+  assert_eq(got[0].text(), "colis 7")
+  assert_eq(got[0].timestamp, 1_700_000_000_123)
+  assert_eq((got[0].header("city") ?? "".to_bytes()).to_string() ?? "", "Laval")
+  assert_eq(got[0].headers.len(), 2)
+  match got[1].value {
+    some(_v) -> assert(false, "a null value came back with a value")
+    none -> {}
+  }
+  c.close()
+}
+
+fn test_records_that_can_t_go_anywhere_fail() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).retry(1, 10, 10))?
+  let name = make_topic(c, 2)?
+  assert_eq(produced_kind(c.produce(kafka.record(name, "", "x").to_partition(5))), "Invalid")
+  assert_eq(produced_kind(c.produce(kafka.record("", "", "x"))), "Invalid")
+  assert_eq(produced_kind(c.produce(kafka.record(unique("nowhere"), "", "x"))), "NotFound")
+  c.close()
+
+  // After close, every record fails, and closing again is harmless.
+  assert_eq(produced_kind(c.produce(kafka.record(name, "", "x"))), "Unavailable")
+  let after = c.produce_all([kafka.record(name, "", "x")])
+  assert_eq(produced_kind(after[0]), "Unavailable")
+  c.close()
+  let m = c.metadata([], true) catch Unavailable {
+    kafka.Metadata([], "", -1, [], 0)
+  }
+  assert_eq(m.controller, -1)
+}
+
+fn test_round_robin_takes_partitions_in_turn() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).partition_by("round-robin"))?
+  let name = make_topic(c, 3)?
+  var seen: List[Int] = []
+  for i in 0..6 {
+    seen.push(c.produce(kafka.record(name, "same-key", "colis {i}"))?.partition)
+  }
+  assert_eq(seen[0], 0)
+  assert_eq(seen[1], 1)
+  assert_eq(seen[2], 2)
+  assert_eq(seen[3], 0)
+  c.close()
+}
+
+fn test_hash_puts_keys_where_java_does_and_the_rest_sticks() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).partition_by("hash"))?
+  let name = make_topic(c, 4)?
+  for city in ["montreal", "laval", "quebec", "gatineau", "sherbrooke"] {
+    let p = c.produce(kafka.record(name, city, city))?
+    assert_eq(p.partition, wire.key_partition(city.to_bytes(), 4))
+  }
+
+  // Without keys, records of one batch share a partition.
+  var records: List[kafka.Record] = []
+  for i in 0..20 {
+    records.push(kafka.record(name, "", "colis {i}"))
+  }
+  let results = c.produce_all(records)
+  var first = -1
+  var same = 0
+  for r in results {
+    let p = r?
+    if first < 0 {
+      first = p.partition
+    }
+    if p.partition == first {
+      same += 1
+    }
+  }
+  assert(same >= 1)
+  c.close()
+}
+
+fn test_sticky_moves_on_when_a_batch_fills() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).batch_max_bytes(200).linger_ms(50))?
+  let name = make_topic(c, 3)?
+  var records: List[kafka.Record] = []
+  for i in 0..30 {
+    records.push(kafka.record(name, "", "colis numéro {i} pour Montréal"))
+  }
+  var partitions: List[Int] = []
+  for r in c.produce_all(records) {
+    let p = r?
+    if not kafka.has_int(partitions, p.partition) {
+      partitions.push(p.partition)
+    }
+  }
+  assert(partitions.len() >= 2, "every record went to partition {partitions[0]}")
+  c.close()
+}
+
+// ================================================================ many records
+
+fn test_produce_all_keeps_order_per_partition() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]))?
+  let name = make_topic(c, 1)?
+  var records: List[kafka.Record] = []
+  for i in 0..500 {
+    records.push(kafka.record(name, "", "colis {i}"))
+  }
+  let results = c.produce_all(records)
+  for i in 0..results.len() {
+    assert_eq(results[i]?.offset, i)
+  }
+  let got = read_all(c, name, 500)?
+  assert_eq(got.len(), 500)
+  assert_eq(got[499].text(), "colis 499")
+  c.close()
+}
+
+fn test_send_and_flush() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).linger_ms(20))?
+  let name = make_topic(c, 2)?
+  let results: Channel[kafka.Produced!] = channel(100)
+  for i in 0..50 {
+    c.send(kafka.record(name, "", "colis {i}"), results)
+  }
+  c.flush()
+  var written = 0
+  for _i in 0..50 {
+    match results.receive_within(0) {
+      some(r) -> {
+        r?
+        written += 1
+      }
+      none -> {}
+    }
+  }
+  assert_eq(written, 50)
+
+  // Flushing with nothing waiting returns at once.
+  c.flush()
+  c.close()
+}
+
+fn test_big_batches_are_split() -> ! {
+  // 200 records of 1 kB, at most 16 kB a batch: several requests.
+  let c = kafka.connect(kafka.brokers([BROKER]).batch_max_bytes(16_000).linger_ms(30))?
+  let name = make_topic(c, 1)?
+  var big: List[String] = []
+  for _i in 0..100 {
+    big.push("0123456789")
+  }
+  let value = big.join("")
+  var records: List[kafka.Record] = []
+  for i in 0..200 {
+    records.push(kafka.record(name, "", "{i}:{value}"))
+  }
+  var last = -1
+  for r in c.produce_all(records) {
+    let p = r?
+    assert_eq(p.offset, last + 1)
+    last = p.offset
+  }
+  assert_eq(last, 199)
+
+  // One record larger than the batch size still goes, alone.
+  let huge = c.produce(kafka.record(name, "", value + value + value + value + value + value + value + value + value + value + value + value + value + value + value + value + value))?
+  assert_eq(huge.offset, 200)
+  c.close()
+}
+
+fn test_a_small_buffer_makes_producers_wait() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).max_buffered_records(2))?
+  let name = make_topic(c, 1)?
+  var records: List[kafka.Record] = []
+  for i in 0..40 {
+    records.push(kafka.record(name, "", "colis {i}"))
+  }
+  var ok = 0
+  for r in c.produce_all(records) {
+    r?
+    ok += 1
+  }
+  assert_eq(ok, 40)
+  c.close()
+}
+
+fn test_linger_gathers_records() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).linger_ms(150))?
+  let name = make_topic(c, 1)?
+  let start = time.now_ms()
+  c.produce(kafka.record(name, "", "colis"))?
+  assert(time.now_ms() - start >= 140, "linger of 150 ms took {time.now_ms() - start} ms")
+  c.close()
+}
+
+// ================================================================ acks and idempotence
+
+fn test_acks_1_and_0() -> ! {
+  let one = kafka.connect(kafka.brokers([BROKER]).required_acks(1))?
+  let name = make_topic(one, 1)?
+  assert_eq(one.produce(kafka.record(name, "", "a"))?.offset, 0)
+  one.close()
+
+  // acks 0: the broker says nothing, so there's no offset.
+  let zero = kafka.connect(kafka.brokers([BROKER]).required_acks(0))?
+  let p = zero.produce(kafka.record(name, "", "b"))?
+  assert_eq(p.offset, -1)
+  var records: List[kafka.Record] = []
+  for i in 0..20 {
+    records.push(kafka.record(name, "", "c{i}"))
+  }
+  for r in zero.produce_all(records) {
+    r?
+  }
+  zero.close()
+
+  let check = kafka.connect(kafka.brokers([BROKER]))?
+  let got = read_all(check, name, 22)?
+  assert_eq(got.len(), 22)
+  check.close()
+}
+
+fn test_without_idempotence() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).without_idempotence())?
+  let name = make_topic(c, 2)?
+  for i in 0..10 {
+    c.produce(kafka.record(name, "k{i}", "colis {i}"))?
+  }
+  assert_eq(read_all(c, name, 10)?.len(), 10)
+  c.close()
+}
+
+fn test_two_clients_write_with_their_own_producer_ids() -> ! {
+  let a = kafka.connect(kafka.brokers([BROKER]))?
+  let b = kafka.connect(kafka.brokers([BROKER]))?
+  let name = make_topic(a, 1)?
+  for i in 0..10 {
+    a.produce(kafka.record(name, "", "a{i}"))?
+    b.produce(kafka.record(name, "", "b{i}"))?
+  }
+  let ids_a = kafka.init_producer_id(a)?
+  let ids_b = kafka.init_producer_id(b)?
+  assert(ids_a[0] != ids_b[0])
+  assert_eq(read_all(a, name, 20)?.len(), 20)
+  a.close()
+  b.close()
+}
+
+// ================================================================ compression and other clients
+
+// rpk, in the secure broker's container, reaching its TLS listener.
+fn rpk(args: List[String], input: String) -> String! {
+  var all = ["exec", "-i", "binx-kafka-secure", "rpk"]
+  for a in args {
+    all.push(a)
+  }
+  for a in ["-X", "brokers=127.0.0.1:21093", "-X", "tls.enabled=true", "-X", "tls.ca=/certs/ca.pem"] {
+    all.push(a)
+  }
+  let out = command.new("docker").args(all).input(input).within(30_000).run()?
+  if not out.successful() {
+    return Failed("rpk {args.join(" ")}: {out.errors()}")
+  }
+  out.output()
+}
+
+fn secure() -> kafka.Client! {
+  kafka.connect(kafka.brokers(["localhost:21093"]).trusting("testdata/ca.pem"))
+}
+
+fn test_gzip_batches_are_read_by_rpk() -> ! {
+  let c = kafka.connect(kafka.brokers(["localhost:21093"]).trusting("testdata/ca.pem").compress("gzip", 6).linger_ms(10))?
+  let name = make_topic(c, 1)?
+  var records: List[kafka.Record] = []
+  for city in ["montreal", "laval", "quebec"] {
+    records.push(kafka.record(name, city, "colis pour {city}"))
+  }
+  for r in c.produce_all(records) {
+    r?
+  }
+  let out = rpk(["topic", "consume", name, "-n", "3", "-f", "%k=%v\n"], "")?
+  assert(out.contains("laval=colis pour laval"), out)
+  assert(out.contains("quebec=colis pour quebec"), out)
+  c.close()
+}
+
+fn test_what_rpk_writes_is_read() -> ! {
+  let c = secure()?
+  let name = make_topic(c, 1)?
+  rpk(["topic", "produce", name, "-k", "levis", "-H", "city:Lévis", "-z", "gzip"], "colis pour Lévis\n")?
+  let got = read_all(c, name, 1)?
+  c.close()
+  assert_eq(got.len(), 1)
+  assert_eq(got[0].key_text(), "levis")
+  assert_eq(got[0].text(), "colis pour Lévis")
+  assert_eq((got[0].header("city") ?? "".to_bytes()).to_string() ?? "", "Lévis")
+}

@@ -1,0 +1,415 @@
+/*
+  Sharing partitions out, without a broker: the four balancers on
+  hand-built members, the subscriptions Java and franz-go write (every
+  version of ConsumerProtocolSubscription, sticky's user data), and the
+  sorting every leader must do the same way.
+*/
+
+import kafka
+import wire
+
+fn member(id: String, topics: List[String], owned: List[kafka.TopicPartitions], generation: Int) -> kafka.MemberSub {
+  kafka.MemberSub(id, "", topics, owned, generation)
+}
+
+fn tp(topic: String, partitions: List[Int]) -> kafka.TopicPartitions {
+  kafka.TopicPartitions(topic, partitions)
+}
+
+// A member's plan as text: "deliveries:0,1 returns:2".
+fn shown(plan: Map[String, List[kafka.TopicPartitions]], id: String) -> String {
+  var out: List[String] = []
+  for t in plan[id] ?? [] {
+    var ps: List[String] = []
+    for p in t.partitions {
+      ps.push("{p}")
+    }
+    out.push("{t.topic}:{ps.join(",")}")
+  }
+  out.join(" ")
+}
+
+fn count_of(plan: Map[String, List[kafka.TopicPartitions]], id: String) -> Int {
+  var n = 0
+  for t in plan[id] ?? [] {
+    n += t.partitions.len()
+  }
+  n
+}
+
+/*
+  Every partition given at most once, and (when `complete`) every one
+  given: what every plan must keep, whatever the balancer.
+*/
+fn check_plan(plan: Map[String, List[kafka.TopicPartitions]], counts: Map[String, Int], complete: Bool) {
+  var seen: Map[String, String] = {}
+  for id in plan.keys() {
+    for t in plan[id] ?? [] {
+      for p in t.partitions {
+        let key = "{t.topic}/{p}"
+        assert(not seen.has(key), "{key} given to {seen[key] ?? ""} and {id}")
+        seen[key] = id
+      }
+    }
+  }
+  if complete {
+    for t in counts.keys() {
+      for p in 0..(counts[t] ?? 0) {
+        assert(seen.has("{t}/{p}"), "{t}/{p} given to nobody")
+      }
+    }
+  }
+}
+
+// A plan's partitions for one member, as what it owns next round.
+fn owned_after(plan: Map[String, List[kafka.TopicPartitions]], id: String) -> List[kafka.TopicPartitions] {
+  plan[id] ?? []
+}
+
+// ================================================================ the balancers
+
+fn test_range_gives_consecutive_partitions_per_topic() {
+  let counts = {"deliveries": 5, "returns": 2}
+  let members = [member("b", ["deliveries", "returns"], [], -1), member("a", ["deliveries"], [], -1)]
+  let plan = kafka.assign("range", members, counts)
+  assert_eq(shown(plan, "a"), "deliveries:0,1,2")
+  assert_eq(shown(plan, "b"), "deliveries:3,4 returns:0,1")
+  check_plan(plan, counts, true)
+}
+
+fn test_range_skips_topics_nobody_reads() {
+  let plan = kafka.assign("range", [member("a", ["deliveries"], [], -1)], {"deliveries": 1, "audit": 3})
+  assert_eq(shown(plan, "a"), "deliveries:0")
+}
+
+fn test_roundrobin_deals_partitions_in_turn() {
+  let counts = {"deliveries": 3, "returns": 2}
+  let members = [member("a", ["deliveries", "returns"], [], -1), member("b", ["deliveries", "returns"], [], -1)]
+  let plan = kafka.assign("roundrobin", members, counts)
+  assert_eq(shown(plan, "a"), "deliveries:0,2 returns:1")
+  assert_eq(shown(plan, "b"), "deliveries:1 returns:0")
+  check_plan(plan, counts, true)
+
+  // A member not subscribed to a topic is passed over.
+  let mixed = kafka.assign("roundrobin", [member("a", ["deliveries"], [], -1), member("b", ["returns"], [], -1)], counts)
+  assert_eq(shown(mixed, "a"), "deliveries:0,1,2")
+  assert_eq(shown(mixed, "b"), "returns:0,1")
+}
+
+fn test_sticky_keeps_what_members_owned() {
+  let counts = {"deliveries": 6}
+  let a = member("a", ["deliveries"], [tp("deliveries", [0, 1, 2, 3, 4, 5])], 3)
+  let b = member("b", ["deliveries"], [], -1)
+  let plan = kafka.assign("sticky", [a, b], counts)
+
+  // a keeps its fair share, b gets the rest.
+  assert_eq(shown(plan, "a"), "deliveries:0,1,2")
+  assert_eq(shown(plan, "b"), "deliveries:3,4,5")
+  check_plan(plan, counts, true)
+
+  // Nothing changes: the plan stays the same.
+  let again = kafka.assign("sticky", [member("a", ["deliveries"], owned_after(plan, "a"), 4), member("b", ["deliveries"], owned_after(plan, "b"), 4)], counts)
+  assert_eq(shown(again, "a"), "deliveries:0,1,2")
+  assert_eq(shown(again, "b"), "deliveries:3,4,5")
+}
+
+fn test_sticky_with_an_uneven_count() {
+  let counts = {"deliveries": 7}
+  let a = member("a", ["deliveries"], [tp("deliveries", [0, 1, 2, 3, 4, 5, 6])], 2)
+  let b = member("b", ["deliveries"], [], -1)
+  let c = member("c", ["deliveries"], [], -1)
+  let plan = kafka.assign("sticky", [a, b, c], counts)
+  assert_eq(count_of(plan, "a"), 3)
+  assert_eq(count_of(plan, "b"), 2)
+  assert_eq(count_of(plan, "c"), 2)
+  check_plan(plan, counts, true)
+}
+
+fn test_sticky_the_newest_generation_s_claim_wins() {
+  let counts = {"deliveries": 2}
+  let stale = member("a", ["deliveries"], [tp("deliveries", [0, 1])], 1)
+  let current = member("b", ["deliveries"], [tp("deliveries", [0])], 5)
+  let plan = kafka.assign("sticky", [stale, current], counts)
+  assert_eq(shown(plan, "b"), "deliveries:0")
+  assert_eq(shown(plan, "a"), "deliveries:1")
+  check_plan(plan, counts, true)
+}
+
+fn test_sticky_drops_claims_it_can_t_keep() {
+  // A partition that no longer exists, and a topic the member left.
+  let a = member("a", ["deliveries"], [tp("deliveries", [0, 9]), tp("returns", [0])], 2)
+  let plan = kafka.assign("sticky", [a], {"deliveries": 2, "returns": 1})
+  assert_eq(shown(plan, "a"), "deliveries:0,1")
+}
+
+fn test_sticky_with_nobody_subscribed() {
+  let plan = kafka.assign("sticky", [member("a", ["deliveries"], [], -1)], {"audit": 2})
+  assert_eq(shown(plan, "a"), "")
+  let empty = kafka.assign("sticky", [], {"audit": 2})
+  assert_eq(empty.len(), 0)
+}
+
+/*
+  KIP-429: a partition moving from a to b goes to nobody in the first
+  round; a gives it up and rejoins, and the second round hands it to b.
+  Both rounds share every partition at most once, and the second shares
+  them all.
+*/
+fn test_cooperative_sticky_moves_partitions_in_two_rounds() {
+  let counts = {"deliveries": 4}
+  let a = member("a", ["deliveries"], [tp("deliveries", [0, 1, 2, 3])], 1)
+  let b = member("b", ["deliveries"], [], -1)
+
+  let first = kafka.assign("cooperative-sticky", [a, b], counts)
+  assert_eq(shown(first, "a"), "deliveries:0,1")
+  assert_eq(shown(first, "b"), "")
+  check_plan(first, counts, false)
+
+  let second = kafka.assign("cooperative-sticky", [member("a", ["deliveries"], owned_after(first, "a"), 2), member("b", ["deliveries"], owned_after(first, "b"), 2)], counts)
+  assert_eq(shown(second, "a"), "deliveries:0,1")
+  assert_eq(shown(second, "b"), "deliveries:2,3")
+  check_plan(second, counts, true)
+}
+
+fn test_cooperative_sticky_ignores_stale_owners() {
+  // a and b both say they own partition 0; b's generation is newer, so
+  // b keeps it and a gives it up.
+  let counts = {"deliveries": 2}
+  let a = member("a", ["deliveries"], [tp("deliveries", [0])], 1)
+  let b = member("b", ["deliveries"], [tp("deliveries", [0])], 4)
+  let plan = kafka.assign("cooperative-sticky", [a, b], counts)
+  assert_eq(shown(plan, "b"), "deliveries:0")
+  assert_eq(shown(plan, "a"), "deliveries:1")
+  check_plan(plan, counts, true)
+}
+
+fn test_many_members_and_topics_converge() {
+  // Six members join one at a time; after each join two rounds of
+  // cooperative-sticky share 3 topics x 5 partitions completely.
+  let counts = {"deliveries": 5, "returns": 5, "pickups": 5}
+  let topics = ["deliveries", "returns", "pickups"]
+  var owned: Map[String, List[kafka.TopicPartitions]] = {}
+  var generation = 1
+  for n in 1..7 {
+    var members: List[kafka.MemberSub] = []
+    for i in 0..n {
+      let id = "member-{i}"
+      members.push(member(id, topics, owned[id] ?? [], generation))
+    }
+    var plan = kafka.assign("cooperative-sticky", members, counts)
+    check_plan(plan, counts, false)
+    generation += 1
+    var round2: List[kafka.MemberSub] = []
+    for i in 0..n {
+      let id = "member-{i}"
+      round2.push(member(id, topics, plan[id] ?? [], generation))
+    }
+    plan = kafka.assign("cooperative-sticky", round2, counts)
+    check_plan(plan, counts, true)
+    var low = 100
+    var high = 0
+    for i in 0..n {
+      let k = count_of(plan, "member-{i}")
+      low = if k < low { k } else { low }
+      high = if k > high { k } else { high }
+    }
+    assert(high - low <= 1, "{n} members: from {low} to {high} partitions each")
+    owned = plan
+    generation += 1
+  }
+}
+
+// ================================================================ subscriptions, as Java writes them
+
+// ConsumerProtocolSubscription, version by version (Kafka's
+// ConsumerProtocolSubscription.json).
+fn java_subscription(version: Int, topics: List[String], user_data: Bytes?, owned: List[kafka.TopicPartitions], generation: Int, rack: String?) -> Bytes {
+  var w = wire.writer()
+  w.int16(version)
+  w.int32(topics.len())
+  for t in topics {
+    w.string(t)
+  }
+  match user_data {
+    some(d) -> w.bytes32(d)
+    none -> w.int32(-1)
+  }
+  if version >= 1 {
+    w.int32(owned.len())
+    for t in owned {
+      w.string(t.topic)
+      w.int32(t.partitions.len())
+      for p in t.partitions {
+        w.int32(p)
+      }
+    }
+  }
+  if version >= 2 {
+    w.int32(generation)
+  }
+  if version >= 3 {
+    w.nullable_string(rack)
+  }
+  w.done()
+}
+
+// StickyAssignorUserData v1: the partitions owned before, the generation.
+fn sticky_user_data(owned: List[kafka.TopicPartitions], generation: Int) -> Bytes {
+  var w = wire.writer()
+  w.int32(owned.len())
+  for t in owned {
+    w.string(t.topic)
+    w.int32(t.partitions.len())
+    for p in t.partitions {
+      w.int32(p)
+    }
+  }
+  w.int32(generation)
+  w.done()
+}
+
+fn generation_data(n: Int) -> Bytes {
+  var w = wire.writer()
+  w.int32(n)
+  w.done()
+}
+
+fn test_every_subscription_version_is_read() {
+  let owned = [tp("deliveries", [1, 3])]
+
+  let v0 = kafka.read_subscription("m0", "", java_subscription(0, ["deliveries", "returns"], none, [], -1, none))
+  assert_eq(v0.topics.join(","), "deliveries,returns")
+  assert_eq(v0.owned.len(), 0)
+  assert_eq(v0.generation, -1)
+
+  let v1 = kafka.read_subscription("m1", "", java_subscription(1, ["deliveries"], none, owned, -1, none))
+  assert_eq(v1.owned[0].partitions.len(), 2)
+  assert_eq(v1.generation, -1)
+
+  let v2 = kafka.read_subscription("m2", "", java_subscription(2, ["deliveries"], none, owned, 7, none))
+  assert_eq(v2.generation, 7)
+
+  let v3 = kafka.read_subscription("m3", "laval-1", java_subscription(3, ["deliveries"], none, owned, 8, "qc-east"))
+  assert_eq(v3.generation, 8)
+  assert_eq(v3.instance, "laval-1")
+  assert_eq(v3.owned[0].partitions[1], 3)
+}
+
+fn test_cooperative_sticky_s_user_data_is_the_generation() {
+  // An older client (v0) tells its generation in the user data only.
+  let s = kafka.read_subscription("m", "", java_subscription(0, ["deliveries"], generation_data(12), [], -1, none))
+  assert_eq(s.generation, 12)
+
+  // When the subscription has one, it wins.
+  let both = kafka.read_subscription("m", "", java_subscription(2, ["deliveries"], generation_data(12), [], 14, none))
+  assert_eq(both.generation, 14)
+}
+
+fn test_sticky_s_user_data_tells_what_was_owned() {
+  // An eager sticky member gave everything up before joining: its
+  // subscription owns nothing, its user data says what it had.
+  let data = sticky_user_data([tp("deliveries", [0, 2])], 9)
+  let s = kafka.read_subscription("m", "", java_subscription(3, ["deliveries"], data, [], 9, none))
+  assert_eq(s.owned.len(), 1)
+  assert_eq(s.owned[0].partitions[1], 2)
+  assert_eq(s.generation, 9)
+
+  // Version 0 of sticky's user data has no generation.
+  var w = wire.writer()
+  w.int32(1)
+  w.string("deliveries")
+  w.int32(1)
+  w.int32(4)
+  let old = kafka.read_subscription("m", "", java_subscription(0, ["deliveries"], w.done(), [], -1, none))
+  assert_eq(old.owned[0].partitions[0], 4)
+  assert_eq(old.generation, -1)
+}
+
+fn test_this_client_s_subscription_reads_back() {
+  let owned = [tp("deliveries", [5])]
+  let b = kafka.subscription_bytes(["deliveries"], owned, 3, "qc-east", kafka.user_data_for("cooperative-sticky", owned, 3))
+  let s = kafka.read_subscription("me", "", b)
+  assert_eq(s.topics.join(","), "deliveries")
+  assert_eq(s.owned[0].partitions[0], 5)
+  assert_eq(s.generation, 3)
+
+  let sticky = kafka.subscription_bytes(["deliveries"], [], 3, "", kafka.user_data_for("sticky", owned, 3))
+  let t = kafka.read_subscription("me", "", sticky)
+  assert_eq(t.owned[0].partitions[0], 5)
+
+  match kafka.user_data_for("range", owned, 3) {
+    some(_d) -> assert(false, "range sent user data")
+    none -> {}
+  }
+}
+
+fn test_garbage_subscriptions_read_as_nothing() {
+  let s = kafka.read_subscription("m", "", "?".to_bytes())
+  assert_eq(s.topics.len(), 0)
+  assert_eq(s.owned.len(), 0)
+
+  // Owned partitions cut short.
+  var w = wire.writer()
+  w.int16(1)
+  w.int32(0)
+  w.int32(-1)
+  w.int32(5)
+  w.string("deliveries")
+  let cut = kafka.read_subscription("m", "", w.done())
+  assert_eq(cut.owned.len(), 0)
+}
+
+fn test_assignments_read_back() {
+  let b = kafka.assignment_bytes([tp("deliveries", [0, 1]), tp("returns", [3])])
+  let got = kafka.read_assignment(b)
+  assert_eq(got.len(), 2)
+  assert_eq(got[1].topic, "returns")
+  assert_eq(got[1].partitions[0], 3)
+  assert_eq(kafka.read_assignment("".to_bytes()).len(), 0)
+}
+
+// ================================================================ ordering
+
+fn test_texts_sort_byte_by_byte() {
+  assert_eq(kafka.sorted_texts(["laval", "Montreal", "levis", "lev", "quebec", ""]).join(","), ",Montreal,laval,lev,levis,quebec")
+  assert(kafka.before("a", "b"))
+  assert(not kafka.before("b", "a"))
+  assert(kafka.before("ab", "abc"))
+  assert(not kafka.before("abc", "abc"))
+}
+
+fn test_members_sort_by_id_and_by_generation() {
+  let ms = [member("c", [], [], 1), member("a", [], [], 3), member("b", [], [], 3)]
+  var ids: List[String] = []
+  for m in kafka.sort_members(ms) {
+    ids.push(m.id)
+  }
+  assert_eq(ids.join(","), "a,b,c")
+  var gens: List[String] = []
+  for m in kafka.by_generation(ms) {
+    gens.push(m.id)
+  }
+  assert_eq(gens.join(","), "a,b,c")
+}
+
+fn test_partitions_join_their_topic() {
+  var list = kafka.add_partition([], "deliveries", 0)
+  list = kafka.add_partition(list, "returns", 4)
+  list = kafka.add_partition(list, "deliveries", 2)
+  assert_eq(list.len(), 2)
+  assert_eq(list[0].partitions.len(), 2)
+}
+
+fn test_metadata_partitions_are_sorted_by_index() {
+  var parts: List[kafka.Partition] = []
+  for i in [2, 0, 1] {
+    parts.push(kafka.Partition(i, 1, 0, [1], [1], [], 0))
+  }
+  let sorted = kafka.sorted_partitions(parts)
+  assert_eq(sorted[0].index, 0)
+  assert_eq(sorted[2].index, 2)
+
+  // Indexes with a gap far away: given back as they came.
+  let gap = kafka.sorted_partitions([kafka.Partition(500, 1, 0, [], [], [], 0), kafka.Partition(0, 1, 0, [], [], [], 0)])
+  assert_eq(gap[0].index, 500)
+}

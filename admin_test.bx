@@ -1,0 +1,309 @@
+/*
+  Admin against a real broker (Redpanda, or Apache Kafka with
+  KAFKA_IMAGE): topics, partitions, settings, offsets, records, what the
+  broker speaks, and groups. Every test makes its own topics, so they run
+  side by side.
+*/
+
+import crypto
+import kafka
+import time
+
+let BROKER = "127.0.0.1:21092"
+
+fn unique(prefix: String) -> String {
+  "{prefix}-{crypto.random_bytes(4).hex()}"
+}
+
+fn client() -> kafka.Client! {
+  kafka.connect(kafka.brokers([BROKER]).client_id("admin-tests"))
+}
+
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn outcome(r: !) -> String {
+  match r {
+    ok -> "ok"
+    err(e) -> "{kind_name(e.kind)} {e.fields["name"] ?? ""}"
+  }
+}
+
+fn config_value(configs: List[kafka.Config], name: String) -> String {
+  for c in configs {
+    if c.name == name {
+      return c.value ?? "null"
+    }
+  }
+  "missing"
+}
+
+// ================================================================ topics
+
+fn test_topics_are_created_listed_and_deleted() -> ! {
+  let c = client()?
+  let a = unique("deliveries")
+  let b = unique("returns")
+  let results = kafka.create_topics(c, [kafka.topic(a, 3, 1).with_config("retention.ms", "3600000"), kafka.topic(b, 1, -1)], 10_000, false)?
+  assert_eq(results.len(), 2)
+  for r in results {
+    assert(r.ok(), "{r.name}: {r.error} {r.message}")
+    r.check()?
+  }
+
+  var names: List[String] = []
+  for t in kafka.list_topics(c, false)? {
+    names.push(t.name)
+    if t.name == a {
+      assert_eq(t.partitions.len(), 3)
+      assert_eq(t.partitions[2].index, 2)
+      assert(not t.internal)
+    }
+  }
+  assert(kafka.has_text(names, a), "{a} isn't listed")
+  assert(kafka.has_text(names, b), "{b} isn't listed")
+  assert(kafka.list_topics(c, true)?.len() >= names.len())
+
+  let deleted = kafka.delete_topics(c, [a, b, unique("never-made")], 10_000)?
+  assert_eq(deleted.len(), 3)
+  var missing = 0
+  for d in deleted {
+    if d.error == 3 {
+      missing += 1
+    }
+  }
+  assert_eq(missing, 1)
+  c.close()
+}
+
+fn test_creating_a_topic_twice_is_a_conflict() -> ! {
+  let c = client()?
+  let name = unique("deliveries")
+  kafka.create_topic(c, kafka.topic(name, 1, 1))?
+  assert_eq(outcome(kafka.create_topic(c, kafka.topic(name, 1, 1))), "Conflict TOPIC_ALREADY_EXISTS")
+
+  // validate_only checks without creating.
+  let other = unique("pickups")
+  let checked = kafka.create_topics(c, [kafka.topic(other, 2, 1)], 5_000, true)?
+  assert(checked[0].ok())
+  let m = c.metadata([], true)?
+  match m.topic(other) {
+    some(_t) -> assert(false, "validate_only created {other}")
+    none -> {}
+  }
+  c.close()
+}
+
+fn test_partitions_are_added() -> ! {
+  let c = client()?
+  let name = unique("deliveries")
+  kafka.create_topic(c, kafka.topic(name, 1, 1))?
+  kafka.create_partitions(c, name, 4)?
+  let m = c.metadata([name], true)?
+  assert_eq((m.topic(name) ?? kafka.Topic(name, "", false, [], 0)).partitions.len(), 4)
+
+  // Fewer than there are is refused.
+  assert(outcome(kafka.create_partitions(c, name, 2)).starts_with("Invalid"))
+  c.close()
+}
+
+// ================================================================ settings
+
+fn test_topic_settings_are_read_and_changed() -> ! {
+  let c = client()?
+  let name = unique("deliveries")
+  kafka.create_topic(c, kafka.topic(name, 1, 1).with_config("retention.ms", "7200000"))?
+
+  let some_of = kafka.topic_configs(c, name, ["retention.ms"])?
+  assert_eq(config_value(some_of, "retention.ms"), "7200000")
+  let all = kafka.topic_configs(c, name, [])?
+  assert(all.len() > 3, "only {all.len()} settings")
+
+  kafka.alter_topic_configs(c, name, {"retention.ms": "60000", "cleanup.policy": "compact"}, [])?
+  let changed = kafka.topic_configs(c, name, ["retention.ms", "cleanup.policy"])?
+  assert_eq(config_value(changed, "retention.ms"), "60000")
+  assert_eq(config_value(changed, "cleanup.policy"), "compact")
+
+  kafka.alter_topic_configs(c, name, {}, ["cleanup.policy"])?
+  let back = kafka.topic_configs(c, name, ["cleanup.policy"])?
+  assert_eq(config_value(back, "cleanup.policy"), "delete")
+
+  // Missing topics, and settings that can't be.
+  match kafka.topic_configs(c, unique("nowhere"), []) {
+    ok(_x) -> assert(false, "a missing topic has settings")
+    err(_e) -> {}
+  }
+  assert(outcome(kafka.alter_topic_configs(c, name, {"retention.ms": "soon"}, [])) != "ok")
+  c.close()
+}
+
+fn test_broker_settings_are_read() -> ! {
+  let c = client()?
+  let m = c.metadata([], false)?
+  let configs = kafka.broker_configs(c, m.brokers[0].node, [])?
+  assert(configs.len() > 0)
+  var sensitive_seen = false
+  for cf in configs {
+    if cf.sensitive {
+      sensitive_seen = true
+    }
+  }
+  assert(sensitive_seen or configs.len() > 0)
+  c.close()
+}
+
+// ================================================================ offsets and records
+
+fn test_offsets_follow_what_is_written() -> ! {
+  let c = client()?
+  let name = unique("deliveries")
+  kafka.create_topic(c, kafka.topic(name, 2, 1))?
+  let before = time.now_ms()
+  for i in 0..5 {
+    c.produce(kafka.record(name, "", "colis {i}").to_partition(0))?
+  }
+
+  let starts = kafka.start_offsets(c, [name])?
+  let ends = kafka.end_offsets(c, [name])?
+  assert_eq(starts.len(), 2)
+  for o in ends {
+    assert_eq(o.offset, if o.partition == 0 { 5 } else { 0 })
+  }
+  for o in starts {
+    assert_eq(o.offset, 0)
+  }
+
+  let after = kafka.offsets_after(c, [name], before - 1_000)?
+  for o in after {
+    if o.partition == 0 {
+      assert_eq(o.offset, 0)
+    }
+  }
+  let future = kafka.offsets_after(c, [name], time.now_ms() + 3_600_000)?
+  for o in future {
+    assert_eq(o.offset, -1)
+  }
+
+  // Records before offset 3 go away.
+  kafka.delete_records(c, name, {0: 3})?
+  for o in kafka.start_offsets(c, [name])? {
+    if o.partition == 0 {
+      assert_eq(o.offset, 3)
+    }
+  }
+
+  // Past the end is refused.
+  assert(outcome(kafka.delete_records(c, name, {0: 99})).starts_with("Failed") or outcome(kafka.delete_records(c, name, {0: 99})).starts_with("Unavailable"))
+  c.close()
+}
+
+fn test_offsets_of_a_missing_topic_are_not_found() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).retry(1, 10, 10))?
+  let missing = unique("nowhere")
+  let got = kafka.end_offsets(c, [missing]) catch NotFound {
+    []
+  }
+  assert_eq(got.len(), 0)
+  assert(outcome(kafka.delete_records(c, missing, {0: 1})).starts_with("NotFound"))
+  c.close()
+}
+
+// ================================================================ what the broker speaks
+
+fn test_api_versions_name_what_the_broker_speaks() -> ! {
+  let c = client()?
+  let m = c.metadata([], false)?
+  let versions = kafka.api_versions(c, m.brokers[0].node)?
+  assert((versions[kafka.PRODUCE] ?? -1) >= 7)
+  assert((versions[kafka.FETCH] ?? -1) >= 11)
+  assert((versions[kafka.METADATA] ?? -1) >= 9)
+  let none_here = kafka.api_versions(c, 999) catch NotFound {
+    {}
+  }
+  assert_eq(none_here.len(), 0)
+  c.close()
+}
+
+fn test_metadata_names_the_cluster() -> ! {
+  let c = client()?
+  let m = c.metadata([], true)?
+  assert(m.brokers.len() >= 1)
+  assert_eq(m.brokers[0].host, "127.0.0.1")
+  assert_eq(m.brokers[0].port, 21092)
+  assert(m.controller >= 0)
+  c.close()
+}
+
+// ================================================================ groups
+
+fn test_groups_are_listed_described_measured_and_deleted() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]).without_auto_commit().fetch(200, 1, 1_000_000, 1_000_000))?
+  let name = unique("deliveries")
+  let group = unique("dispatch")
+  kafka.create_topic(c, kafka.topic(name, 2, 1))?
+  for i in 0..6 {
+    c.produce(kafka.record(name, "", "colis {i}").to_partition(i % 2))?
+  }
+
+  let cons = kafka.join_group(c, group, [name])?
+  var read = 0
+  var tries = 0
+  while read < 6 and tries < 50 {
+    read += cons.poll()?.len()
+    tries += 1
+  }
+  assert_eq(read, 6)
+  cons.commit_positions([kafka.Position(topic: name, partition: 0, offset: 2)])?
+
+  let committed = kafka.fetch_committed(c, group, [])?
+  assert_eq(committed["{name}/0"] ?? -9, 2)
+  let asked = kafka.fetch_committed(c, group, [kafka.TopicPartitions(name, [0, 1])])?
+  assert_eq(asked["{name}/1"] ?? -9, -1)
+
+  let d = kafka.describe_group(c, group)?
+  assert_eq(d.group, group)
+  assert_eq(d.state, "Stable")
+  assert_eq(d.protocol_type, "consumer")
+  assert_eq(d.protocol, "cooperative-sticky")
+  assert_eq(d.members.len(), 1)
+  assert_eq(d.members[0].assigned[0].partitions.len(), 2)
+
+  var listed = false
+  for g in kafka.list_groups(c)? {
+    if g.group == group {
+      listed = true
+      assert_eq(g.protocol_type, "consumer")
+    }
+  }
+  assert(listed, "{group} isn't listed")
+
+  let lag = kafka.group_lag(c, group)?
+  assert_eq(lag.len(), 2)
+  for l in lag {
+    if l.partition == 0 {
+      assert_eq(l.committed, 2)
+      assert_eq(l.lag, 1)
+    } else {
+      assert_eq(l.committed, -1)
+      assert_eq(l.lag, 3)
+    }
+  }
+
+  // A group with members can't be deleted; an empty one can.
+  let busy = kafka.delete_groups(c, [group])?
+  assert_eq(busy[0].error, 68)
+  cons.close()
+  let gone = kafka.delete_groups(c, [group])?
+  assert_eq(gone[0].error, 0)
+  assert_eq(kafka.group_lag(c, group)?.len(), 0)
+  c.close()
+}

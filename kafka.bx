@@ -2699,9 +2699,9 @@ private fn producer(c: Client) {
   var next_init = 0
 
   while true {
-    let now = time.now_ms()
-    let wake = next_wake(waiting, again, s, now)
+    let wake = next_wake(waiting, again, s, time.now_ms())
     let got = if wake < 0 { c.out.receive() } else { c.out.receive_within(wake) }
+    let now = time.now_ms()
 
     match got {
       none -> {}
@@ -2764,8 +2764,13 @@ private fn producer(c: Client) {
 
             let key = "{r.topic}/{partition}"
             var b = waiting[key] ?? Batch(topic: r.topic, partition: partition, records: [], replies: [], added: [], started: now)
+            // A record without a time gets the time it was given, as
+            // Java's, so its result can say it.
             var placed = r
             placed.partition = partition
+            if placed.timestamp <= 0 {
+              placed.timestamp = now
+            }
             b.records.push(placed)
             b.replies.push(reply)
             b.added.push(now)
