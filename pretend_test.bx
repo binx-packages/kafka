@@ -209,6 +209,7 @@ fn old_versions_answer(list: List[List[Int]]) -> Bytes {
 }
 
 // A topic the pretend broker has: its name, partitions, and an error.
+// A topic in a Metadata answer; error -1: no error, but no leader yet.
 type Has {
   name: String
   partitions: Int
@@ -265,7 +266,7 @@ fn metadata_with(q: Req, port: Int, controller: Int, topics: List[Has]) -> Bytes
   w.int32(controller)
   w.array_len(shown.len(), true)
   for t in shown {
-    w.int16(t.error)
+    w.int16(if t.error < 0 { 0 } else { t.error })
     w.compact_string(t.name)
     if v >= 10 {
       w.raw(kafka.zero_uuid())
@@ -275,7 +276,7 @@ fn metadata_with(q: Req, port: Int, controller: Int, topics: List[Has]) -> Bytes
     for p in 0..t.partitions {
       w.int16(0)
       w.int32(p)
-      w.int32(1)
+      w.int32(if t.error < 0 { -1 } else { 1 })
       w.int32(0)
       w.array_len(1, true)
       w.int32(1)
@@ -944,7 +945,7 @@ fn test_topics_just_made_missing_or_refused() -> ! {
           return Answer(metadata_answer(Req(3, q.version, q.serial, kafka.metadata_body([], false, q.version), 0), 21139, empty))
         }
       }
-      let new_one = if q.nth < 2 { Has("new", 0, 3) } else { Has("new", 1, 0) }
+      let new_one = if q.nth < 2 { Has("new", 0, 3) } else if q.nth == 2 { Has("new", 1, -1) } else { Has("new", 1, 0) }
       return Answer(metadata_answer(q, 21139, [new_one, Has("secret", 0, 29)]))
     }
     if q.api == 22 {
@@ -955,7 +956,7 @@ fn test_topics_just_made_missing_or_refused() -> ! {
   let c = kafka.connect(at(21139))?
   assert_eq(produced(c.produce(kafka.record("new", "", "colis"))), "ok 0@0")
   assert(produced(c.produce(kafka.record("secret", "", "colis"))).starts_with("Forbidden"))
-  assert(produced(c.produce(kafka.record("gone", "", "colis"))).starts_with("NotFound: kafka: topic gone doesn't exist"))
+  assert(produced(c.produce(kafka.record("gone", "", "colis"))).starts_with("NotFound: kafka: topic gone: UNKNOWN_TOPIC_OR_PARTITION"))
   c.close()
 }
 
@@ -1473,5 +1474,53 @@ fn test_a_poll_fails_when_offsets_can_t_be_found() -> ! {
   let cons = kafka.consume_partitions(c, [kafka.Start("deliveries", 1, kafka.START)])?
   assert(polled(cons.poll()).starts_with("Forbidden: kafka: offsets of deliveries partition 1"))
   cons.close()
+  c.close()
+}
+
+// ================================================================ admin
+
+// DescribeConfigs v4: one setting, with the broker setting it comes from.
+fn configs_answer() -> Bytes {
+  var w = wire.writer()
+  w.int32(0)
+  w.array_len(1, true)
+  w.int16(0)
+  w.compact_nullable_string(none)
+  w.int8(2)
+  w.compact_string("deliveries")
+  w.array_len(1, true)
+  w.compact_string("retention.ms")
+  w.compact_nullable_string("604800000")
+  w.bool(false)
+  w.int8(5)
+  w.bool(false)
+  w.array_len(1, true)
+  w.compact_string("log.retention.ms")
+  w.compact_nullable_string("604800000")
+  w.int8(5)
+  w.tags(true)
+  w.int8(3)
+  w.compact_nullable_string("How long records are kept")
+  w.tags(true)
+  w.tags(true)
+  w.tags(true)
+  w.done()
+}
+
+fn test_settings_with_their_synonyms() -> ! {
+  pretend(21160, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    if q.api == 3 {
+      return Answer(metadata_answer(q, 21160, [Has("deliveries", 1, 0)]))
+    }
+    Answer(configs_answer())
+  })
+  let c = kafka.connect(at(21160))?
+  let configs = kafka.topic_configs(c, "deliveries", ["retention.ms"])?
+  assert_eq(configs.len(), 1)
+  assert_eq(configs[0].value ?? "", "604800000")
+  assert_eq(configs[0].is_default, true)
   c.close()
 }

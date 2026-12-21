@@ -47,6 +47,26 @@ fn config_value(configs: List[kafka.Config], name: String) -> String {
   "missing"
 }
 
+/*
+  A topic setting once it reads `want`, or what it reads after 5 s:
+  Apache Kafka knows a new topic, and applies a change, a moment after it
+  answers.
+*/
+fn setting_once(c: kafka.Client, name: String, key: String, want: String) -> String {
+  var got = ""
+  for _i in 0..50 {
+    match kafka.topic_configs(c, name, [key]) {
+      ok(configs) -> got = config_value(configs, key)
+      err(e) -> got = e.message
+    }
+    if got == want {
+      return got
+    }
+    time.sleep(100)
+  }
+  got
+}
+
 // ================================================================ topics
 
 fn test_topics_are_created_listed_and_deleted() -> ! {
@@ -108,8 +128,19 @@ fn test_partitions_are_added() -> ! {
   let name = unique("deliveries")
   kafka.create_topic(c, kafka.topic(name, 1, 1))?
   kafka.create_partitions(c, name, 4)?
-  let m = c.metadata([name], true)?
-  assert_eq((m.topic(name) ?? kafka.Topic(name, "", false, [], 0)).partitions.len(), 4)
+
+  // Apache Kafka tells its brokers a moment later.
+  var count = 0
+  var tries = 0
+  while count < 4 and tries < 50 {
+    let m = c.metadata([name], true)?
+    count = (m.topic(name) ?? kafka.Topic(name, "", false, [], 0)).partitions.len()
+    if count < 4 {
+      time.sleep(100)
+    }
+    tries += 1
+  }
+  assert_eq(count, 4)
 
   // Fewer than there are is refused.
   assert(outcome(kafka.create_partitions(c, name, 2)).starts_with("Invalid"))
@@ -123,19 +154,17 @@ fn test_topic_settings_are_read_and_changed() -> ! {
   let name = unique("deliveries")
   kafka.create_topic(c, kafka.topic(name, 1, 1).with_config("retention.ms", "7200000"))?
 
-  let some_of = kafka.topic_configs(c, name, ["retention.ms"])?
-  assert_eq(config_value(some_of, "retention.ms"), "7200000")
+  assert_eq(setting_once(c, name, "retention.ms", "7200000"), "7200000")
   let all = kafka.topic_configs(c, name, [])?
   assert(all.len() > 3, "only {all.len()} settings")
 
   kafka.alter_topic_configs(c, name, {"retention.ms": "60000", "cleanup.policy": "compact"}, [])?
+  assert_eq(setting_once(c, name, "retention.ms", "60000"), "60000")
   let changed = kafka.topic_configs(c, name, ["retention.ms", "cleanup.policy"])?
-  assert_eq(config_value(changed, "retention.ms"), "60000")
   assert_eq(config_value(changed, "cleanup.policy"), "compact")
 
   kafka.alter_topic_configs(c, name, {}, ["cleanup.policy"])?
-  let back = kafka.topic_configs(c, name, ["cleanup.policy"])?
-  assert_eq(config_value(back, "cleanup.policy"), "delete")
+  assert_eq(setting_once(c, name, "cleanup.policy", "delete"), "delete")
 
   // Missing topics, and settings that can't be.
   match kafka.topic_configs(c, unique("nowhere"), []) {

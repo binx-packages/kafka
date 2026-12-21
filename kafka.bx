@@ -81,6 +81,10 @@ type Settings {
   // brokers allow it). Off, as in franz-go: create topics on purpose.
   auto_create: Bool = false
 
+  // How many times a topic the brokers don't know yet is asked for again
+  // before it's taken as missing.
+  unknown_topic_retries: Int = 4
+
   // Retries of a request that failed for a reason that passes (a leader
   // moving, a broker restarting): how many, and the wait between them,
   // doubling from `backoff_ms` to `max_backoff_ms`.
@@ -170,6 +174,14 @@ type Settings {
   fn metadata_max_age(self, ms: Int) -> Settings {
     var s = self
     s.metadata_ms = positive(ms, 300_000)
+    s
+  }
+
+  // How many times metadata is asked again for a topic the brokers
+  // don't know yet (just created), before it's NotFound. 0: none.
+  fn retry_unknown_topics(self, times: Int) -> Settings {
+    var s = self
+    s.unknown_topic_retries = if times >= 0 { times } else { 0 }
     s
   }
 
@@ -3193,25 +3205,36 @@ private fn learn_topic_fresh(c: Client, name: String) -> Topic! {
   topic_of(c, m, name)
 }
 
+/*
+  A topic from metadata. One the brokers don't know yet (just created:
+  Apache Kafka takes a moment to tell every broker), or with a partition
+  that has no leader yet, is asked for again, fresh, up to
+  `unknown_topic_retries` times, as franz-go does.
+*/
 private fn topic_of(c: Client, m: Metadata, name: String) -> Topic! {
-  match m.topic(name) {
-    some(t) -> {
-      if t.error == 3 {
-        // Just created, maybe: ask once more, fresh.
-        let again = c.metadata([name], true)?
-        let t2 = again.topic(name) ?? t
-        if t2.error != 0 {
-          failure(t2.error, "topic {name}")?
-        }
-        return t2
-      }
-      if t.error != 0 {
-        failure(t.error, "topic {name}")?
-      }
-      t
-    }
-    none -> NotFound("kafka: topic {name} doesn't exist", {"code": "3", "name": "UNKNOWN_TOPIC_OR_PARTITION"})
+  let s = c.settings
+  var t = m.topic(name) ?? Topic(name, "", false, [], 3)
+  var tries = 0
+  while (t.error == 3 or t.error == 5 or leaderless(t)) and tries < s.unknown_topic_retries {
+    tries += 1
+    time.sleep(backoff(s, tries))
+    let again = c.metadata([name], true)?
+    t = again.topic(name) ?? Topic(name, "", false, [], 3)
   }
+  if t.error != 0 {
+    failure(t.error, "topic {name}")?
+  }
+  t
+}
+
+// Whether a partition has no leader (a topic just created).
+private fn leaderless(t: Topic) -> Bool {
+  for p in t.partitions {
+    if p.leader < 0 {
+      return true
+    }
+  }
+  false
 }
 
 // InitProducerId: the producer id and epoch idempotent writes use.
