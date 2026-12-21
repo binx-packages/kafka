@@ -2,8 +2,8 @@
   "name": "kafka",
   "license": "Apache-2.0",
   "dependencies": {
-    "lz4": "../lz4",
-    "snappy": "../snappy",
-    "zstd": "../zstd"
+    "lz4": "github.com/binx-packages/lz4@main",
+    "snappy": "github.com/binx-packages/snappy@main",
+    "zstd": "github.com/binx-packages/zstd@main"
   }
 }

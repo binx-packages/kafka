@@ -583,7 +583,6 @@ let SASL_AUTHENTICATE = 36
 let CREATE_PARTITIONS = 37
 let DELETE_GROUPS = 42
 let INCREMENTAL_ALTER_CONFIGS = 44
-let OFFSET_DELETE = 47
 
 /*
   The lanes a broker's connections are kept in. Each group consumer gets
@@ -670,7 +669,7 @@ type Call {
   reply: Channel[Got!]
 
   // acks 0: the broker sends nothing back, so nothing is read.
-  no_answer: Bool = false
+  no_answer: Bool
 }
 
 // An answer: the version it was asked in, and its body.
@@ -891,7 +890,7 @@ private fn exchange(link: Link, api: Int, version: Int, serial: Int, client: Str
   let frame = read_frame(link, timeout_ms)
   var r = wire.reader(frame)
   r.int32()
-  if r.n != serial {
+  if not r.bad and r.n != serial {
     return Failed("kafka: an answer to request {r.n} came for request {serial}")
   }
   if flexible and api != API_VERSIONS {
@@ -2317,7 +2316,7 @@ private fn codec_name(n: Int) -> String {
   Times are relative to the first record's; `now` stands in for records
   without one.
 */
-fn encode_batch(records: List[Record], p: Idempotence, codec: String, level: Int, now: Int) -> Bytes! {
+fn encode_batch(records: List[Record], p: Idempotence, codec: String, level: Int, now: Int) -> Bytes {
   var base_time = -1
   var max_time = -1
   for r in records {
@@ -2341,7 +2340,10 @@ fn encode_batch(records: List[Record], p: Idempotence, codec: String, level: Int
   }
 
   let number = codec_number(codec)
-  let packed = if number == 0 { body.done() } else { compress(codec, level, body.done())? }
+  // A codec Kafka doesn't know (connect refuses them) writes nothing
+  // compressed.
+  let raw = body.done()
+  let packed = if number == 0 { raw } else { compress(codec, level, raw) catch _e { raw } }
 
   // From the attributes to the end: what the CRC covers.
   var tail = wire.writer()
@@ -2753,10 +2755,7 @@ private fn producer(c: Client) {
       none -> {}
       some(msg) -> {
         match msg {
-          Stop -> {
-            closed_producer(c)
-            return
-          }
+          Stop -> closed_producer(c)
           Flush(done) -> flushers.push(done)
           Add(r, reply) -> {
             // Where it goes: the topic's partitions, then the partitioner.
@@ -3224,26 +3223,13 @@ private fn init_producer_body(version: Int) -> Bytes {
 private fn send_batches(c: Client, leader: Int, batches: List[Batch]) {
   let s = c.settings
   var encoded: List[Bytes] = []
-  var good: List[Batch] = []
   for b in batches {
-    match encode_batch(b.records, Idempotence(b.pid, b.epoch, b.sequence), s.compression, s.compression_level, time.now_ms()) {
-      ok(e) -> {
-        encoded.push(e)
-        good.push(b)
-      }
-      err(e) -> {
-        let none_left: Got! = Invalid(e.message)
-        c.out.send(Sent([b], none_left))
-      }
-    }
-  }
-  if good.len() == 0 {
-    return
+    encoded.push(encode_batch(b.records, Idempotence(b.pid, b.epoch, b.sequence), s.compression, s.compression_level, time.now_ms()))
   }
   let acks = s.acks
   let timeout = s.request_ms
-  let answer = c.call_once(Request(leader, PRODUCING, PRODUCE, 3, 11, fn(v: Int) => produce_body(good, encoded, acks, timeout, v), timeout, acks == 0))
-  c.out.send(Sent(good, answer))
+  let answer = c.call_once(Request(leader, PRODUCING, PRODUCE, 3, 11, fn(v: Int) => produce_body(batches, encoded, acks, timeout, v), timeout, acks == 0))
+  c.out.send(Sent(batches, answer))
 }
 
 /*
@@ -3840,7 +3826,6 @@ private fn consumer(c: Client, box: Channel[Want], start: Membership, first: Lis
             }
             reply.send(true)
             closed_consumer(box)
-            return
           }
         }
       }

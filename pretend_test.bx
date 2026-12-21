@@ -1,0 +1,943 @@
+/*
+  What a real broker rarely or never does, but an old one, a proxy, a
+  broken network or an impostor might: each must end in a clear answer
+  or a clear failure, never a crash or a hang. A pretend broker plays
+  those parts, on ports 21100 to 21999 (one per test: they run side by
+  side).
+
+  Contents:
+    the pretend broker
+    answers it gives
+    connections
+    logging in
+    producing
+    fetching
+    groups
+*/
+
+import base64
+import crypto
+import kafka
+import net
+import time
+import wire
+
+// ================================================================ the pretend broker
+
+// A request as the pretend broker got it; `nth` counts the requests of
+// that API before it, on every connection.
+type Req {
+  api: Int
+  version: Int
+  serial: Int
+  body: Bytes
+  nth: Int
+}
+
+// What it does with a request.
+enum Reply {
+  Answer(body: Bytes)
+  WrongSerial(body: Bytes)
+  Raw(data: Bytes)
+  InPieces(body: Bytes)
+  HalfThenHangup(body: Bytes)
+  Hangup
+  Hang
+  NoReply
+}
+
+type Asked {
+  q: Req
+  reply: Channel[Reply]
+}
+
+// Starts a pretend broker on `port`, answering with `script`.
+fn pretend(port: Int, script: fn(Req) -> Reply) {
+  let l = match net.listen(port) {
+    some(l) -> l
+    none -> panic("port {port} is taken")
+  }
+  let hub: Channel[Asked] = channel()
+  spawn counter(hub, script)
+  spawn acceptor(l, hub)
+}
+
+fn acceptor(l: net.Listener, hub: Channel[Asked]) {
+  while true {
+    match l.accept() {
+      some(c) -> spawn serve(c, hub)
+      none -> return
+    }
+  }
+}
+
+// One process counts every request, so scripts can answer the first
+// one way and the next another.
+fn counter(hub: Channel[Asked], script: fn(Req) -> Reply) {
+  var counts: Map[Int, Int] = {}
+  for a in hub {
+    let n = counts[a.q.api] ?? 0
+    counts[a.q.api] = n + 1
+    var q = a.q
+    q.nth = n
+    a.reply.send(script(q))
+  }
+}
+
+fn serve(c: net.Conn, hub: Channel[Asked]) {
+  var buffer = "".to_bytes()
+  while true {
+    let got = match c.read_bytes() {
+      some(d) -> d
+      none -> return
+    }
+    buffer = buffer + got
+    while buffer.len() >= 4 and buffer.len() >= 4 + buffer.int32_be(0) {
+      let size = buffer.int32_be(0)
+      let frame = buffer.slice(4, 4 + size)
+      buffer = buffer.slice(4 + size, buffer.len())
+      var r = wire.reader(frame)
+      r.int16()
+      let api = r.n
+      r.int16()
+      let version = r.n
+      r.int32()
+      let serial = r.n
+      r.string()
+      if kafka.is_flexible(api, version) {
+        r.tags(true)
+      }
+      let q = Req(api, version, serial, frame.slice(r.at, frame.len()), 0)
+      let reply: Channel[Reply] = channel(1)
+      hub.send(Asked(q, reply))
+      match reply.receive() ?? Hangup {
+        Answer(body) -> c.write_bytes(framed(q, q.serial, body))
+        WrongSerial(body) -> c.write_bytes(framed(q, q.serial + 1000, body))
+        Raw(data) -> c.write_bytes(data)
+        InPieces(body) -> {
+          let all = framed(q, q.serial, body)
+          let third = all.len() / 3
+          c.write_bytes(all.slice(0, third))
+          time.sleep(30)
+          c.write_bytes(all.slice(third, 2 * third))
+          time.sleep(30)
+          c.write_bytes(all.slice(2 * third, all.len()))
+        }
+        HalfThenHangup(body) -> {
+          let all = framed(q, q.serial, body)
+          c.write_bytes(all.slice(0, all.len() / 2))
+          c.close()
+          return
+        }
+        Hangup -> {
+          c.close()
+          return
+        }
+        Hang -> {}
+        NoReply -> {}
+      }
+    }
+  }
+}
+
+// An answer with its size and header (v1 for flexible versions, except
+// ApiVersions, always v0).
+fn framed(q: Req, serial: Int, body: Bytes) -> Bytes {
+  var w = wire.writer()
+  w.int32(serial)
+  if kafka.is_flexible(q.api, q.version) and q.api != 18 {
+    w.uvarint(0)
+  }
+  w.raw(body)
+  let inner = w.done()
+  var out = wire.writer()
+  out.bytes32(inner)
+  out.done()
+}
+
+// ================================================================ answers it gives
+
+/*
+  The versions it speaks: [api, min, max] each. EVERY is what this
+  client needs at the newest versions it writes.
+*/
+let EVERY = [[0, 3, 11], [1, 4, 12], [2, 6, 7], [3, 9, 12], [8, 8, 8], [9, 6, 7], [10, 3, 3], [11, 6, 7], [12, 4, 4], [13, 4, 5], [14, 4, 5], [15, 5, 5], [16, 3, 4], [17, 1, 1], [18, 0, 3], [19, 5, 7], [20, 4, 5], [21, 2, 2], [22, 2, 4], [32, 4, 4], [36, 0, 2], [37, 2, 3], [42, 2, 2], [44, 1, 1]]
+
+// The same, with some APIs capped at an older version.
+fn capped(caps: List[List[Int]]) -> List[List[Int]] {
+  var out: List[List[Int]] = []
+  for v in EVERY {
+    var top = v[2]
+    for c in caps {
+      if c[0] == v[0] {
+        top = c[1]
+      }
+    }
+    out.push([v[0], v[1], top])
+  }
+  out
+}
+
+fn versions_answer(list: List[List[Int]]) -> Bytes {
+  var w = wire.writer()
+  w.int16(0)
+  w.array_len(list.len(), true)
+  for v in list {
+    w.int16(v[0])
+    w.int16(v[1])
+    w.int16(v[2])
+    w.tags(true)
+  }
+  w.int32(0)
+  w.tags(true)
+  w.done()
+}
+
+// The answer of a broker too old for ApiVersions v3: v0, with the error.
+fn old_versions_answer(list: List[List[Int]]) -> Bytes {
+  var w = wire.writer()
+  w.int16(35)
+  w.array_len(list.len(), false)
+  for v in list {
+    w.int16(v[0])
+    w.int16(v[1])
+    w.int16(v[2])
+  }
+  w.done()
+}
+
+// A topic the pretend broker has: its name, partitions, and an error.
+type Has {
+  name: String
+  partitions: Int
+  error: Int = 0
+}
+
+/*
+  Metadata, in the version asked: one broker (node 1, this one), the
+  controller, and the topics (every topic when asked for all; else the
+  ones asked, unknown ones with UNKNOWN_TOPIC_OR_PARTITION).
+*/
+fn metadata_answer(q: Req, port: Int, topics: List[Has]) -> Bytes {
+  metadata_with(q, port, 1, topics)
+}
+
+fn metadata_with(q: Req, port: Int, controller: Int, topics: List[Has]) -> Bytes {
+  let v = q.version
+  var r = wire.reader(q.body)
+  r.array(true)
+  let count = r.n
+  var asked: List[String] = []
+  for _i in 0..count {
+    if v >= 10 {
+      r.skip(16)
+    }
+    r.compact_string()
+    asked.push(r.s)
+    r.tags(true)
+  }
+  var shown: List[Has] = []
+  if count < 0 {
+    shown = topics
+  } else {
+    for name in asked {
+      var found = Has(name, 0, 3)
+      for t in topics {
+        if t.name == name {
+          found = t
+        }
+      }
+      shown.push(found)
+    }
+  }
+
+  var w = wire.writer()
+  w.int32(0)
+  w.array_len(1, true)
+  w.int32(1)
+  w.compact_string("127.0.0.1")
+  w.int32(port)
+  w.compact_nullable_string(none)
+  w.tags(true)
+  w.compact_nullable_string("pretend")
+  w.int32(controller)
+  w.array_len(shown.len(), true)
+  for t in shown {
+    w.int16(t.error)
+    w.compact_string(t.name)
+    if v >= 10 {
+      w.raw(kafka.zero_uuid())
+    }
+    w.bool(false)
+    w.array_len(t.partitions, true)
+    for p in 0..t.partitions {
+      w.int16(0)
+      w.int32(p)
+      w.int32(1)
+      w.int32(0)
+      w.array_len(1, true)
+      w.int32(1)
+      w.array_len(1, true)
+      w.int32(1)
+      w.array_len(0, true)
+      w.tags(true)
+    }
+    w.int32(0)
+    w.tags(true)
+  }
+  if v <= 10 {
+    w.int32(0)
+  }
+  w.tags(true)
+  w.done()
+}
+
+fn producer_id_answer(code: Int, id: Int) -> Bytes {
+  var w = wire.writer()
+  w.int32(0)
+  w.int16(code)
+  w.int64(id)
+  w.int16(0)
+  w.tags(true)
+  w.done()
+}
+
+// The partitions a Produce request writes to: "topic/partition".
+fn produced_to(q: Req) -> List[String] {
+  let flexible = q.version >= 9
+  var r = wire.reader(q.body)
+  r.str(flexible)
+  r.int16()
+  r.int32()
+  r.array(flexible)
+  let nt = r.n
+  var out: List[String] = []
+  for _i in 0..nt {
+    r.str(flexible)
+    let name = r.s
+    r.array(flexible)
+    let np = r.n
+    for _j in 0..np {
+      r.int32()
+      out.push("{name}/{r.n}")
+      r.bytes(flexible)
+      r.tags(flexible)
+    }
+    r.tags(flexible)
+  }
+  out
+}
+
+/*
+  Produce's answer, in the version asked: `code` for every partition
+  written to, offsets from `offset`; v8 and newer carry `message` and a
+  record error.
+*/
+fn produce_answer(q: Req, code: Int, offset: Int, message: String) -> Bytes {
+  let flexible = q.version >= 9
+  let parts = produced_to(q)
+  var w = wire.writer()
+  w.array_len(parts.len(), flexible)
+  for key in parts {
+    let at = kafka.last_slash(key)
+    w.str(key.slice(0, at), flexible)
+    w.array_len(1, flexible)
+    w.int32(key.slice(at + 1, key.len()).to_int() ?? 0)
+    w.int16(code)
+    w.int64(offset)
+    w.int64(-1)
+    if q.version >= 5 {
+      w.int64(0)
+    }
+    if q.version >= 8 {
+      w.array_len(1, flexible)
+      w.int32(0)
+      w.nullable_str("record 0: {message}", flexible)
+      w.tags(flexible)
+      w.nullable_str(message, flexible)
+    }
+    w.tags(flexible)
+    w.tags(flexible)
+  }
+  w.int32(0)
+  w.tags(flexible)
+  w.done()
+}
+
+// A broker that speaks `list`, knows `topics`, and answers everything
+// else with `rest`.
+fn broker(port: Int, list: List[List[Int]], topics: List[Has], rest: fn(Req) -> Reply) -> fn(Req) -> Reply {
+  fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(list))
+    }
+    if q.api == 3 {
+      return Answer(metadata_answer(q, port, topics))
+    }
+    rest(q)
+  }
+}
+
+fn topic_of(m: kafka.Metadata, name: String) -> kafka.Topic {
+  m.topic(name) ?? kafka.Topic(name, "", false, [], 3)
+}
+
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn connected(s: kafka.Settings) -> String {
+  match kafka.connect(s) {
+    ok(c) -> {
+      c.close()
+      "connected"
+    }
+    err(e) -> "{kind_name(e.kind)}: {e.message}"
+  }
+}
+
+fn produced(p: kafka.Produced!) -> String {
+  match p {
+    ok(v) -> "ok {v.partition}@{v.offset}"
+    err(e) -> "{kind_name(e.kind)}: {e.message}"
+  }
+}
+
+fn at(port: Int) -> kafka.Settings {
+  kafka.brokers(["127.0.0.1:{port}"]).retry(2, 10, 20).request_timeout(2_000).dial_timeout(2_000)
+}
+
+fn nothing(_q: Req) -> Reply {
+  Hangup
+}
+
+// ================================================================ connections
+
+fn test_an_old_broker_answers_api_versions_in_v0() -> ! {
+  // Metadata at v9 only: no topic ids, the cluster's operations field.
+  pretend(21100, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(old_versions_answer(capped([[3, 9], [18, 2]])))
+    }
+    if q.api == 3 {
+      return Answer(metadata_answer(q, 21100, [Has("deliveries", 2, 0)]))
+    }
+    Hangup
+  })
+  let c = kafka.connect(at(21100))?
+  let m = c.metadata(["deliveries"], true)?
+  assert_eq(topic_of(m, "deliveries").partitions.len(), 2)
+  assert_eq(m.cluster, "pretend")
+  c.close()
+}
+
+fn test_metadata_v10_has_topic_ids() -> ! {
+  pretend(21101, broker(21101, capped([[3, 10]]), [Has("deliveries", 1, 0)], nothing))
+  let c = kafka.connect(at(21101))?
+  let m = c.metadata(["deliveries"], true)?
+  assert_eq(topic_of(m, "deliveries").id, "00000000000000000000000000000000")
+  c.close()
+}
+
+fn test_a_broker_too_old_is_refused() {
+  pretend(21102, broker(21102, capped([[3, 8]]), [], nothing))
+  let message = connected(at(21102))
+  assert(message.contains("doesn't speak API 3 at version 9 or newer"), message)
+}
+
+fn test_api_versions_failing_or_empty() {
+  pretend(21103, fn(q: Req) -> Reply {
+    var w = wire.writer()
+    w.int16(if q.nth == 0 { 33 } else { 0 })
+    w.uvarint(1)
+    w.int32(0)
+    w.tags(true)
+    Answer(w.done())
+  })
+  let unsupported = connected(at(21103).retry(0, 10, 10))
+  assert(unsupported.contains("UNSUPPORTED_SASL_MECHANISM"), unsupported)
+  let empty = connected(at(21103).retry(0, 10, 10))
+  assert(empty.contains("is it a Kafka broker?"), empty)
+}
+
+fn test_nothing_listening() {
+  let message = connected(at(21104).retry(1, 10, 10))
+  assert(message.starts_with("Unavailable: kafka: can't reach 127.0.0.1:21104"), message)
+}
+
+fn test_answers_to_another_request_are_refused() {
+  pretend(21105, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    WrongSerial(metadata_answer(q, 21105, []))
+  })
+  let message = connected(at(21105))
+  assert(message.contains("an answer to request 1002 came for request 2"), message)
+}
+
+fn test_answers_too_short_or_too_big() {
+  pretend(21106, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    if q.nth == 0 {
+      return Raw(Bytes.from_list([0, 0, 0, 2, 0, 0]) ?? "".to_bytes())
+    }
+    Raw(Bytes.from_list([127, 255, 255, 255, 0, 0, 0, 2]) ?? "".to_bytes())
+  })
+  let short = connected(at(21106).retry(0, 10, 10))
+  assert(short.contains("an answer too short to read"), short)
+  let big = connected(at(21106).retry(0, 10, 10))
+  assert(big.contains("an answer of 2147483647 bytes"), big)
+}
+
+fn test_a_broker_that_hangs_up_mid_answer() {
+  pretend(21107, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    HalfThenHangup(metadata_answer(q, 21107, []))
+  })
+  let message = connected(at(21107).retry(0, 10, 10))
+  assert(message.contains("the broker closed the connection"), message)
+}
+
+fn test_a_broker_that_never_answers() {
+  pretend(21108, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    Hang
+  })
+  let started = time.now_ms()
+  let message = connected(at(21108).retry(0, 10, 10).request_timeout(300))
+  assert(message.contains("no answer within 300 ms"), message)
+  assert(time.now_ms() - started < 3_000)
+}
+
+fn test_a_connection_that_never_opens() {
+  // Accepts, never answers ApiVersions: the call gives up first, at its
+  // own time limit, while the connection is still opening.
+  pretend(21109, fn(_q: Req) -> Reply {
+    Hang
+  })
+  let message = connected(at(21109).retry(0, 10, 10).request_timeout(200).dial_timeout(5_000))
+  assert(message.contains("no answer from broker -1 within 200 ms"), message)
+}
+
+fn test_answers_in_pieces_are_put_together() -> ! {
+  pretend(21110, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return InPieces(versions_answer(EVERY))
+    }
+    InPieces(metadata_answer(q, 21110, [Has("deliveries", 3, 0)]))
+  })
+  let c = kafka.connect(at(21110))?
+  assert_eq(topic_of(c.metadata(["deliveries"], true)?, "deliveries").partitions.len(), 3)
+  c.close()
+}
+
+fn test_a_broken_metadata_answer() {
+  pretend(21111, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    Answer("??".to_bytes())
+  })
+  let message = connected(at(21111))
+  assert(message.contains("a Metadata answer that can't be read"), message)
+}
+
+fn test_a_dropped_connection_is_opened_again() -> ! {
+  // The first Metadata hangs up; the retry opens a new connection.
+  pretend(21112, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    if q.nth == 0 {
+      return Hangup
+    }
+    Answer(metadata_answer(q, 21112, []))
+  })
+  let c = kafka.connect(at(21112))?
+  c.close()
+}
+
+fn test_a_controller_the_client_doesn_t_know() {
+  // Metadata names controller 7, which isn't among the brokers.
+  pretend(21113, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    Answer(metadata_with(q, 21113, 7, []))
+  })
+  let c = kafka.connect(at(21113)) catch e {
+    panic(e.message)
+  }
+  let message = match kafka.create_topics(c, [kafka.NewTopic(name: "deliveries")], 1_000, false) {
+    ok(_r) -> "created"
+    err(e) -> e.message
+  }
+  assert(message.contains("broker 7 isn't known"), message)
+  c.close()
+}
+
+// ================================================================ logging in
+
+/*
+  A broker that logs in with SCRAM-SHA-256 as RFC 5802 says, for user
+  "depot" and password "Poutine-Laval" (salt and rounds fixed), unless
+  `cheat`: then its first message or its proof is wrong.
+*/
+fn scram_broker(port: Int, cheat: String) -> fn(Req) -> Reply {
+  fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    if q.api == 17 {
+      var w = wire.writer()
+      w.int16(0)
+      w.int32(1)
+      w.string("SCRAM-SHA-256")
+      return Answer(w.done())
+    }
+    if q.api == 36 {
+      var r = wire.reader(q.body)
+      r.bytes(true)
+      let message = r.data.to_string() ?? ""
+      if message.starts_with("n,,") {
+        // client-first: answer with the nonce extended, salt, rounds.
+        let nonce = kafka.scram_value(message.slice(3, message.len()), "r")
+        let first = if cheat == "first" { "r=someone-else,s=c2FsdA==,i=4096" } else { "r={nonce}pretend,s={base64.encode("sel-de-mer".to_bytes())},i=4096" }
+        return Answer(sasl_answer(0, "", first.to_bytes()))
+      }
+      // client-final: the proof that the broker knows the password too.
+      let salted = crypto.pbkdf2_sha256("Poutine-Laval".to_bytes(), "sel-de-mer".to_bytes(), 4096, 32)
+      let server_key = crypto.hmac_sha256(salted, "Server Key".to_bytes())
+      let proof = if cheat == "proof" { "AAAA" } else { base64.encode(crypto.hmac_sha256(server_key, "fixed".to_bytes())) }
+      return Answer(sasl_answer(0, "", "v={proof}".to_bytes()))
+    }
+    Answer(metadata_answer(q, port, []))
+  }
+}
+
+fn sasl_answer(code: Int, message: String, data: Bytes) -> Bytes {
+  var w = wire.writer()
+  w.int16(code)
+  w.compact_nullable_string(if message == "" { none } else { message })
+  w.compact_bytes(data)
+  w.int64(0)
+  w.tags(true)
+  w.done()
+}
+
+fn test_scram_from_an_impostor_is_refused() {
+  // The client checks the broker's proof against the whole conversation,
+  // which the pretend broker didn't sign: refused as an impostor, without
+  // a retry.
+  pretend(21120, scram_broker(21120, "none"))
+  let message = connected(at(21120).with_login(kafka.scram_sha256("depot", "Poutine-Laval")))
+  assert(message.contains("couldn't prove it knows the password"), message)
+
+  pretend(21121, scram_broker(21121, "proof"))
+  let wrong = connected(at(21121).with_login(kafka.scram_sha256("dé,pot=1", "Poutine-Laval")))
+  assert(wrong.contains("couldn't prove"), wrong)
+
+  pretend(21122, scram_broker(21122, "first"))
+  let invalid = connected(at(21122).with_login(kafka.scram_sha512("depot", "Poutine-Laval")))
+  assert(invalid.contains("SCRAM answer isn't valid"), invalid)
+}
+
+fn test_a_mechanism_the_broker_doesn_t_offer() {
+  pretend(21123, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    var w = wire.writer()
+    w.int16(33)
+    w.int32(2)
+    w.string("SCRAM-SHA-256")
+    w.string("SCRAM-SHA-512")
+    Answer(w.done())
+  })
+  let message = connected(at(21123).with_login(kafka.oauth_bearer("t0k3n")))
+  assert(message.contains("doesn't take OAUTHBEARER (it offers SCRAM-SHA-256, SCRAM-SHA-512)"), message)
+}
+
+/*
+  OAUTHBEARER (RFC 7628) on SaslAuthenticate v1 (not flexible): the
+  broker checks the token in the client's message.
+*/
+fn test_oauthbearer_sends_the_token() -> ! {
+  pretend(21124, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(capped([[36, 1]])))
+    }
+    if q.api == 17 {
+      var w = wire.writer()
+      w.int16(0)
+      w.int32(1)
+      w.string("OAUTHBEARER")
+      return Answer(w.done())
+    }
+    if q.api == 36 {
+      var r = wire.reader(q.body)
+      r.bytes(false)
+      let message = r.data
+      let expected = "n,,".to_bytes() + kafka.soh() + "auth=Bearer t0k3n".to_bytes() + kafka.soh() + kafka.soh()
+      var w = wire.writer()
+      if message.hex() == expected.hex() {
+        w.int16(0)
+        w.nullable_string(none)
+      } else {
+        w.int16(58)
+        w.nullable_string("")
+      }
+      w.bytes32("".to_bytes())
+      w.int64(0)
+      return Answer(w.done())
+    }
+    Answer(metadata_answer(q, 21124, []))
+  })
+  let c = kafka.connect(at(21124).with_login(kafka.oauth_bearer("t0k3n")))?
+  c.close()
+  let refused = connected(at(21124).with_login(kafka.oauth_bearer("expired")))
+  assert(refused.contains("login refused: SASL_AUTHENTICATION_FAILED"), refused)
+}
+
+fn test_scram_values_are_found_by_name() {
+  assert_eq(kafka.scram_value("r=abc,s=xyz,i=4096", "i"), "4096")
+  assert_eq(kafka.scram_value("r=abc", "v"), "")
+  assert_eq(kafka.scram_name("a=b,c"), "a=3Db=2Cc")
+}
+
+// RFC 7677's example, and PBKDF2-HMAC-SHA-512 against RFC 6070's
+// construction (checked with Python's hashlib).
+fn test_scram_keys_match_the_rfcs() {
+  let salted = crypto.pbkdf2_sha256("pencil".to_bytes(), base64.decode("W22ZaJ0SNY7soEsUEjb6gQ==") ?? "".to_bytes(), 4096, 32)
+  let client_key = crypto.hmac_sha256(salted, "Client Key".to_bytes())
+  let stored = crypto.sha256(client_key)
+  let auth = "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+  let proof = kafka.xor(client_key, crypto.hmac_sha256(stored, auth.to_bytes()))
+  assert_eq(base64.encode(proof), "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+  assert_eq(kafka.pbkdf2_sha512("password".to_bytes(), "salt".to_bytes(), 1).slice(0, 8).hex(), "867f70cf1ade02cf")
+  assert_eq(kafka.pbkdf2_sha512("password".to_bytes(), "salt".to_bytes(), 2).slice(0, 8).hex(), "e1d9c16aa681708a")
+}
+
+// ================================================================ producing
+
+// Produce's answer with a code per "topic/partition" (0 for the others).
+fn produce_codes(q: Req, codes: Map[String, Int]) -> Bytes {
+  let flexible = q.version >= 9
+  let parts = produced_to(q)
+  var w = wire.writer()
+  w.array_len(parts.len(), flexible)
+  for key in parts {
+    let at = kafka.last_slash(key)
+    w.str(key.slice(0, at), flexible)
+    w.array_len(1, flexible)
+    w.int32(key.slice(at + 1, key.len()).to_int() ?? 0)
+    w.int16(codes[key] ?? 0)
+    w.int64(100)
+    w.int64(-1)
+    w.int64(0)
+    w.tags(flexible)
+    w.tags(flexible)
+  }
+  w.int32(0)
+  w.tags(flexible)
+  w.done()
+}
+
+/*
+  A broker for producing to "deliveries" (2 partitions), at Produce v7:
+  InitProducerId by `init`, Produce by `produce`.
+*/
+fn producing(port: Int, list: List[List[Int]], init: fn(Req) -> Reply, produce: fn(Req) -> Reply) -> fn(Req) -> Reply {
+  broker(port, list, [Has("deliveries", 2, 0)], fn(q: Req) -> Reply {
+    if q.api == 22 {
+      return init(q)
+    }
+    if q.api == 0 {
+      return produce(q)
+    }
+    Hangup
+  })
+}
+
+fn ids(_q: Req) -> Reply {
+  Answer(producer_id_answer(0, 4242))
+}
+
+let AT_7 = [[0, 7]]
+
+fn test_a_moving_leader_is_tried_again() -> ! {
+  pretend(21130, producing(21130, capped(AT_7), ids, fn(q: Req) -> Reply {
+    if q.nth == 0 {
+      return Answer(produce_answer(q, 6, -1, ""))
+    }
+    Answer(produce_answer(q, 0, 40, ""))
+  }))
+  let c = kafka.connect(at(21130))?
+  assert_eq(produced(c.produce(kafka.record("deliveries", "", "colis").to_partition(1))), "ok 1@40")
+  c.close()
+}
+
+fn test_a_record_refused_says_why() -> ! {
+  // Produce v9: flexible, with the record's own error.
+  pretend(21131, producing(21131, capped([[0, 9]]), ids, fn(q: Req) -> Reply {
+    Answer(produce_answer(q, 87, -1, "a key is required for compacted topics"))
+  }))
+  let c = kafka.connect(at(21131))?
+  let message = produced(c.produce(kafka.record("deliveries", "", "colis").to_partition(0)))
+  assert(message.starts_with("Invalid: kafka: deliveries partition 0: a key is required"), message)
+
+  // Without a message, the record error's own.
+  c.close()
+}
+
+fn test_unreadable_produce_answers_are_tried_again() -> ! {
+  pretend(21132, producing(21132, capped(AT_7), ids, fn(q: Req) -> Reply {
+    if q.nth == 0 {
+      return Answer("?".to_bytes())
+    }
+    if q.nth == 1 {
+      // An answer that names no partition of the request.
+      var w = wire.writer()
+      w.int32(0)
+      w.int32(0)
+      return Answer(w.done())
+    }
+    Answer(produce_answer(q, 0, 7, ""))
+  }))
+  let c = kafka.connect(at(21132))?
+  assert_eq(produced(c.produce(kafka.record("deliveries", "", "colis").to_partition(0))), "ok 0@7")
+  c.close()
+}
+
+fn test_a_broken_connection_fails_records_with_its_kind() -> ! {
+  pretend(21133, producing(21133, capped(AT_7), ids, fn(q: Req) -> Reply {
+    WrongSerial(produce_answer(q, 0, 1, ""))
+  }))
+  let c = kafka.connect(at(21133))?
+  let message = produced(c.produce(kafka.record("deliveries", "", "colis").to_partition(0)))
+  assert(message.starts_with("Failed: kafka: an answer to request"), message)
+  c.close()
+}
+
+fn test_producer_ids_come_after_a_failure() -> ! {
+  pretend(21134, producing(21134, capped(AT_7), fn(q: Req) -> Reply {
+    Answer(producer_id_answer(if q.nth == 0 { 15 } else { 0 }, 99))
+  }, fn(q: Req) -> Reply {
+    Answer(produce_answer(q, 0, 3, ""))
+  }))
+  let c = kafka.connect(at(21134).retry(0, 10, 10))?
+  assert_eq(produced(c.produce(kafka.record("deliveries", "", "colis").to_partition(0))), "ok 0@3")
+  c.close()
+}
+
+fn test_records_expire_waiting_for_a_producer_id() -> ! {
+  pretend(21135, producing(21135, capped(AT_7), fn(_q: Req) -> Reply {
+    Answer(producer_id_answer(49, -1))
+  }, nothing))
+  let c = kafka.connect(at(21135).retry(0, 10, 10).delivery_timeout(300))?
+  let message = produced(c.produce(kafka.record("deliveries", "", "colis").to_partition(0)))
+  assert(message.contains("wasn't written within the delivery timeout"), message)
+  c.close()
+}
+
+fn test_records_expire_while_retried() -> ! {
+  pretend(21136, producing(21136, capped(AT_7), ids, fn(q: Req) -> Reply {
+    Answer(produce_answer(q, 7, -1, ""))
+  }))
+  let c = kafka.connect(at(21136).delivery_timeout(400).retry(2, 20, 80))?
+  let message = produced(c.produce(kafka.record("deliveries", "", "colis").to_partition(0)))
+  assert(message.contains("wasn't written within the delivery timeout"), message)
+  c.close()
+}
+
+/*
+  One request for both partitions: partition 0's leader moved (tried
+  again), partition 1 is out of sequence (fails, and the producer id
+  starts over). Partition 0's retry goes with the new id, numbered from
+  0 again.
+*/
+fn test_a_new_producer_id_renumbers_waiting_batches() -> ! {
+  pretend(21137, producing(21137, capped(AT_7), fn(q: Req) -> Reply {
+    Answer(producer_id_answer(0, 500 + q.nth))
+  }, fn(q: Req) -> Reply {
+    if q.nth == 0 {
+      return Answer(produce_codes(q, {"deliveries/0": 6, "deliveries/1": 45}))
+    }
+    var r = wire.reader(q.body)
+    r.string()
+    r.int16()
+    r.int32()
+    r.int32()
+    r.string()
+    r.int32()
+    r.int32()
+    r.int32()
+    let batch = r.b.slice(r.at, r.b.len())
+    if batch.int64_be(43) != 501 or batch.int32_be(53) != 0 {
+      return Hangup
+    }
+    Answer(produce_codes(q, {}))
+  }))
+  let c = kafka.connect(at(21137).linger_ms(100))?
+  let results = c.produce_all([kafka.record("deliveries", "", "a").to_partition(0), kafka.record("deliveries", "", "b").to_partition(1)])
+  assert_eq(produced(results[0]), "ok 0@100")
+  assert(produced(results[1]).contains("OUT_OF_ORDER_SEQUENCE_NUMBER"), produced(results[1]))
+  c.close()
+}
+
+fn test_a_duplicate_is_taken_as_written() -> ! {
+  pretend(21138, producing(21138, capped(AT_7), ids, fn(q: Req) -> Reply {
+    Answer(produce_answer(q, 46, -1, ""))
+  }))
+  let c = kafka.connect(at(21138))?
+  assert_eq(produced(c.produce(kafka.record("deliveries", "", "colis").to_partition(0))), "ok 0@-1")
+  c.close()
+}
+
+fn test_topics_just_made_missing_or_refused() -> ! {
+  // "new" is unknown at first, then there; "secret" is refused; "gone"
+  // isn't in the answer at all.
+  pretend(21139, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(capped(AT_7)))
+    }
+    if q.api == 3 {
+      var r = wire.reader(q.body)
+      r.array(true)
+      if r.n > 0 {
+        r.skip(16)
+        r.compact_string()
+        if r.s == "gone" {
+          var empty: List[Has] = []
+          return Answer(metadata_answer(Req(3, q.version, q.serial, kafka.metadata_body([], false, q.version), 0), 21139, empty))
+        }
+      }
+      let new_one = if q.nth < 2 { Has("new", 0, 3) } else { Has("new", 1, 0) }
+      return Answer(metadata_answer(q, 21139, [new_one, Has("secret", 0, 29)]))
+    }
+    if q.api == 22 {
+      return Answer(producer_id_answer(0, 1))
+    }
+    Answer(produce_answer(q, 0, 0, ""))
+  })
+  let c = kafka.connect(at(21139))?
+  assert_eq(produced(c.produce(kafka.record("new", "", "colis"))), "ok 0@0")
+  assert(produced(c.produce(kafka.record("secret", "", "colis"))).starts_with("Forbidden"))
+  assert(produced(c.produce(kafka.record("gone", "", "colis"))).starts_with("NotFound: kafka: topic gone doesn't exist"))
+  c.close()
+}

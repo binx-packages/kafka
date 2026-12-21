@@ -43,7 +43,7 @@ fn batch_at(values: List[String], base: Int, producer: Int, attributes: Int) -> 
   for v in values {
     records.push(kafka.record("deliveries", "", v).at(1_700_000_000_000))
   }
-  let b = kafka.encode_batch(records, kafka.Idempotence(producer, 0, 0), "none", 0, 0)?
+  let b = kafka.encode_batch(records, kafka.Idempotence(producer, 0, 0), "none", 0, 0)
   recrc(patch(patch(patch(b, 0, 8, base), 43, 8, producer), 21, 2, attributes))
 }
 
@@ -70,7 +70,7 @@ fn test_records_come_back_as_they_went() -> ! {
     kafka.record_bytes("deliveries", none, none).at(1_700_000_000_000),
     kafka.record("deliveries", "laval", "colis 3"),
   ]
-  let b = kafka.encode_batch(records, kafka.Idempotence(), "none", 0, 1_700_000_001_000)?
+  let b = kafka.encode_batch(records, kafka.Idempotence(), "none", 0, 1_700_000_001_000)
   let got = kafka.decode_batches("deliveries", 2, b, 0, [], true)?
   assert_eq(got.records.len(), 3)
   assert_eq(got.next, 3)
@@ -103,7 +103,7 @@ fn test_records_come_back_as_they_went() -> ! {
 }
 
 fn test_a_batch_s_header_says_who_wrote_it() -> ! {
-  let b = kafka.encode_batch([kafka.record("deliveries", "", "x")], kafka.Idempotence(42, 3, 17), "none", 0, 5)?
+  let b = kafka.encode_batch([kafka.record("deliveries", "", "x")], kafka.Idempotence(42, 3, 17), "none", 0, 5)
   var r = wire.reader(b)
   r.skip(16)
   r.int8()
@@ -203,7 +203,7 @@ fn test_every_codec_round_trips() -> ! {
   }
   let codecs = [["gzip", "0"], ["gzip", "9"], ["snappy", "0"], ["lz4", "0"], ["lz4", "9"], ["zstd", "0"], ["zstd", "19"]]
   for c in codecs {
-    let b = kafka.encode_batch(records, kafka.Idempotence(), c[0], c[1].to_int() ?? 0, 1)?
+    let b = kafka.encode_batch(records, kafka.Idempotence(), c[0], c[1].to_int() ?? 0, 1)
     assert_eq(kafka.codec_name(b.int16_be(21) & 7), c[0])
     let got = kafka.decode_batches("deliveries", 0, b, 0, [], true)?
     assert_eq(got.records.len(), 200)

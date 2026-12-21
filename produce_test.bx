@@ -291,12 +291,14 @@ fn test_acks_1_and_0() -> ! {
   for r in zero.produce_all(records) {
     r?
   }
-  zero.close()
 
-  let check = kafka.connect(kafka.brokers([BROKER]))?
+  // Read before closing: a broker may drop what it hadn't read yet from
+  // a connection that closes, and with acks 0 nobody would know.
+  let check = kafka.connect(kafka.brokers([BROKER]).fetch(200, 1, 1_000_000, 1_000_000))?
   let got = read_all(check, name, 22)?
   assert_eq(got.len(), 22)
   check.close()
+  zero.close()
 }
 
 fn test_without_idempotence() -> ! {
