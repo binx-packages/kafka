@@ -93,6 +93,17 @@ case "$plain_image" in
     wait_for docker exec binx-kafka-plain rpk cluster health --exit-when-healthy -X brokers=127.0.0.1:21092 ;;
 esac
 wait_for docker exec binx-kafka-secure rpk cluster health --exit-when-healthy -X admin.hosts=127.0.0.1:9644 -X brokers=127.0.0.1:21093 -X tls.enabled=true -X tls.ca=/certs/ca.pem
+# Every test makes topics of its own: more partitions than Redpanda allows
+# in 512 MB by default.
+limits() {
+  docker exec "$1" rpk cluster config set topic_memory_per_partition 10000 -X admin.hosts=127.0.0.1:9644
+  docker exec "$1" rpk cluster config set topic_partitions_per_shard 50000 -X admin.hosts=127.0.0.1:9644
+}
+case "$plain_image" in
+  apache/kafka*) ;;
+  *) wait_for limits binx-kafka-plain ;;
+esac
+wait_for limits binx-kafka-secure
 wait_for docker exec binx-kafka-secure rpk security user create depot256 -p Poutine-Laval --mechanism SCRAM-SHA-256
 wait_for docker exec binx-kafka-secure rpk security user create depot512 -p Bagel-Mile-End --mechanism SCRAM-SHA-512
 
@@ -100,4 +111,4 @@ if [ "${1:-}" = "--up" ]; then
   exit 0
 fi
 
-binx test --coverage --min 100 "$@"
+binx test --coverage --min 100 --timeout 60 "$@"

@@ -582,7 +582,12 @@ let DELETE_GROUPS = 42
 let INCREMENTAL_ALTER_CONFIGS = 44
 let OFFSET_DELETE = 47
 
-// The lanes a broker's connections are kept in.
+/*
+  The lanes a broker's connections are kept in. Each group consumer gets
+  a lane of its own (3 and up) for its coordinator: JoinGroup waits until
+  every member has joined, and must not hold up another member's
+  heartbeats, or anything else, on a shared connection.
+*/
 let GENERAL = 0
 let PRODUCING = 1
 let FETCHING = 2
@@ -1297,6 +1302,8 @@ enum Ask {
   Learn(m: Metadata)
   Known(reply: Channel[Metadata?])
   Forget
+  NewLane(reply: Channel[Int])
+  DropLane(lane: Int)
   Shut
 }
 
@@ -1351,6 +1358,7 @@ private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
   var latest: Metadata? = none
   var turn = 0
   var closed = false
+  var next_lane = 3
 
   for ask in box {
     match ask {
@@ -1403,6 +1411,18 @@ private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
       }
       Known(reply) -> reply.send(latest)
       Forget -> latest = none
+      NewLane(reply) -> {
+        reply.send(next_lane)
+        next_lane += 1
+      }
+      DropLane(lane) -> {
+        for name in lanes.keys() {
+          if name.split("/")[1] == "{lane}" {
+            (lanes[name] ?? channel()).close()
+            lanes.remove(name)
+          }
+        }
+      }
       Shut -> {
         // The connections end; the process stays, to tell later calls
         // the client is closed (a send on a closed channel would stop
@@ -3639,8 +3659,10 @@ fn join_group(c: Client, group: String, topics: List[String]) -> Consumer! {
       return Invalid("kafka: the balancers are cooperative-sticky, sticky, range and roundrobin, not {b}")
     }
   }
+  let lane: Channel[Int] = channel(1)
+  c.box.send(NewLane(lane))
   let box: Channel[Want] = channel()
-  spawn consumer(c, box, Membership(group: group, topics: topics), [])
+  spawn consumer(c, box, Membership(group: group, topics: topics, lane: lane.receive() ?? GENERAL), [])
   Consumer(box)
 }
 
@@ -3655,6 +3677,7 @@ type Membership {
   joined: Bool = false
   rejoin: Bool = true
   last_beat: Int = 0
+  lane: Int = 0
 }
 
 // The consumer process.
@@ -3786,6 +3809,9 @@ private fn consumer(c: Client, box: Channel[Want], start: Membership, first: Lis
               }
               leave_group(c, g) catch _e {}
             }
+            if grouped {
+              c.box.send(DropLane(g.lane))
+            }
             reply.send(true)
             closed_consumer(box)
             return
@@ -3903,6 +3929,7 @@ private fn poll_once(c: Client, at: Map[String, Position], paused: List[String],
     waiting += 1
   }
   var refresh = false
+  var reset = false
   var failure_seen: Error? = none
   while waiting > 0 {
     let wait = if membership.joined { s.heartbeat_ms } else { s.max_wait_ms + s.request_ms }
@@ -3918,6 +3945,7 @@ private fn poll_once(c: Client, at: Map[String, Position], paused: List[String],
                 // Out of range: deleted by retention, or a wrong seek.
                 p.offset = if s.reset_to_end { END } else { START }
                 positions[key] = p
+                reset = true
                 continue
               }
               if f.error != 0 {
@@ -3955,6 +3983,15 @@ private fn poll_once(c: Client, at: Map[String, Position], paused: List[String],
   }
   if refresh {
     c.metadata(names, true) catch _e {}
+  }
+
+  // Partitions reset (out of range) start from where they are now, as
+  // Java's: a record written before the next poll isn't skipped.
+  if reset {
+    match resolve_positions(c, positions) {
+      ok(resolved) -> positions = resolved
+      err(_e) -> {}
+    }
   }
   match failure_seen {
     some(e) -> {
@@ -4073,7 +4110,7 @@ private fn heartbeat(c: Client, g: Membership) -> Membership {
   m.last_beat = time.now_ms()
   let s = c.settings
   let group = g.group
-  let got = c.call_once(Request(g.coordinator, GENERAL, HEARTBEAT, 4, 4, fn(v: Int) => heartbeat_body(group, g.generation, g.member, s.instance), s.request_ms, false))
+  let got = c.call_once(Request(g.coordinator, g.lane, HEARTBEAT, 4, 4, fn(v: Int) => heartbeat_body(group, g.generation, g.member, s.instance), s.request_ms, false))
   match got {
     ok(answer) -> {
       var r = wire.reader(answer.body)
@@ -4303,7 +4340,7 @@ private fn join_once(c: Client, g: Membership, owned: Map[String, Position], pre
   }
   let group = g.group
   let member = g.member
-  let got = c.call_within(g.coordinator, GENERAL, JOIN_GROUP, 6, 7, fn(v: Int) => join_body(s, group, member, protocols, metas, v), s.rebalance_ms + s.request_ms)
+  let got = c.call_within(g.coordinator, g.lane, JOIN_GROUP, 6, 7, fn(v: Int) => join_body(s, group, member, protocols, metas, v), s.rebalance_ms + s.request_ms)
   let v = got.version
   var r = wire.reader(got.body)
   r.int32()
@@ -4377,7 +4414,7 @@ private fn sync_once(c: Client, g: Membership, plan: Map[String, List[TopicParti
     assignments.push(assignment_bytes(plan[id] ?? []))
   }
   let group = g.group
-  let got = c.call_within(g.coordinator, GENERAL, SYNC_GROUP, 4, 5, fn(v: Int) => sync_body(s, group, g, members, assignments, v), s.rebalance_ms + s.request_ms)
+  let got = c.call_within(g.coordinator, g.lane, SYNC_GROUP, 4, 5, fn(v: Int) => sync_body(s, group, g, members, assignments, v), s.rebalance_ms + s.request_ms)
   var r = wire.reader(got.body)
   r.int32()
   r.int16()
@@ -4416,7 +4453,7 @@ private fn leave_group(c: Client, g: Membership) -> ! {
   let s = c.settings
   let group = g.group
   let member = g.member
-  let got = c.call(g.coordinator, GENERAL, LEAVE_GROUP, 4, 5, fn(v: Int) => leave_body(group, member, s.instance, v))
+  let got = c.call(g.coordinator, g.lane, LEAVE_GROUP, 4, 5, fn(v: Int) => leave_body(group, member, s.instance, v))
   var r = wire.reader(got.body)
   r.int32()
   r.int16()
@@ -4453,7 +4490,7 @@ private fn commit_now(c: Client, g: Membership, marks: Map[String, Position]) ->
   let s = c.settings
   var list: List[Position] = marks.values()
   let group = g.group
-  let got = c.call(g.coordinator, GENERAL, OFFSET_COMMIT, 8, 8, fn(v: Int) => commit_body(group, g, s.instance, list))
+  let got = c.call(g.coordinator, g.lane, OFFSET_COMMIT, 8, 8, fn(v: Int) => commit_body(group, g, s.instance, list))
   var r = wire.reader(got.body)
   r.int32()
   r.array(true)

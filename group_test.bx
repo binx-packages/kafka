@@ -1,0 +1,364 @@
+/*
+  Consumer groups on a real broker: two members share a topic's
+  partitions with each balancer (cooperative-sticky's two rounds
+  included) until every partition is read by exactly one of them;
+  commits, auto commits, leaving, and static members.
+*/
+
+import crypto
+import kafka
+import time
+
+let BROKER = "127.0.0.1:21092"
+
+fn unique(prefix: String) -> String {
+  "{prefix}-{crypto.random_bytes(4).hex()}"
+}
+
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// Quick heartbeats and fetches, so rebalances take a moment, not minutes.
+fn settings() -> kafka.Settings {
+  kafka.brokers([BROKER]).fetch(150, 1, 50_000_000, 1_000_000).group_timeouts(6_000, 10_000, 150).auto_commit_every(300)
+}
+
+fn fill(c: kafka.Client, partitions: Int, count: Int) -> String! {
+  let name = unique("deliveries")
+  kafka.create_topic(c, kafka.topic(name, partitions, 1))?
+  var records: List[kafka.Record] = []
+  for i in 0..count {
+    records.push(kafka.record(name, "", "colis {i}").to_partition(i % partitions))
+  }
+  for r in c.produce_all(records) {
+    r?
+  }
+  name
+}
+
+/*
+  A member's poll loop, in its own process: it polls until told to stop,
+  sending what each poll read ("!" and the message when a poll fails).
+*/
+fn poller(cons: kafka.Consumer, stop: Channel[Bool], read: Channel[String]) {
+  while true {
+    match stop.receive_within(0) {
+      some(_b) -> {
+        cons.close()
+        read.close()
+        return
+      }
+      none -> {}
+    }
+    match cons.poll() {
+      ok(records) -> {
+        for r in records {
+          read.send(r.text())
+        }
+      }
+      err(e) -> read.send("!{e.message}")
+    }
+  }
+}
+
+fn keys(positions: List[kafka.Position]) -> List[String] {
+  var out: List[String] = []
+  for p in positions {
+    out.push("{p.topic}/{p.partition}")
+  }
+  out
+}
+
+fn has(xs: List[String], x: String) -> Bool {
+  for v in xs {
+    if v == x {
+      return true
+    }
+  }
+  false
+}
+
+// Both members read, no partition twice, every partition once.
+fn shared(a: List[String], b: List[String], total: Int) -> Bool {
+  if a.len() == 0 or b.len() == 0 or a.len() + b.len() != total {
+    return false
+  }
+  for k in a {
+    if has(b, k) {
+      return false
+    }
+  }
+  true
+}
+
+// Every value that came, without repeats; panics on a failed poll.
+fn drain(read: Channel[String], seen: Map[String, Bool]) -> Map[String, Bool] {
+  var out = seen
+  while true {
+    match read.receive_within(0) {
+      some(v) -> {
+        assert(not v.starts_with("!"), v)
+        out[v] = true
+      }
+      none -> return out
+    }
+  }
+}
+
+/*
+  One member joins and takes every partition; a second joins; within 20
+  seconds the two share the partitions, each read by exactly one, and
+  every record is read.
+*/
+fn two_members(balancer: String) -> ! {
+  let s = settings().balance_with([balancer])
+  let c = kafka.connect(s)?
+  let name = fill(c, 6, 60)?
+  let group = unique("dispatch-{balancer}")
+
+  let first = kafka.join_group(c, group, [name])?
+  let stop_a: Channel[Bool] = channel(1)
+  let read_a: Channel[String] = channel(1_000)
+  spawn poller(first, stop_a, read_a)
+  var seen: Map[String, Bool] = {}
+  var deadline = time.now_ms() + 15_000
+  while first.assigned().len() < 6 and time.now_ms() < deadline {
+    seen = drain(read_a, seen)
+    time.sleep(50)
+  }
+  assert_eq(first.assigned().len(), 6)
+
+  let second = kafka.join_group(c, group, [name])?
+  let stop_b: Channel[Bool] = channel(1)
+  let read_b: Channel[String] = channel(1_000)
+  spawn poller(second, stop_b, read_b)
+
+  // Stable: shared the same way twice in a row, 300 ms apart.
+  var stable = 0
+  deadline = time.now_ms() + 20_000
+  while stable < 2 and time.now_ms() < deadline {
+    seen = drain(read_a, seen)
+    seen = drain(read_b, seen)
+    if shared(keys(first.assigned()), keys(second.assigned()), 6) {
+      stable += 1
+    } else {
+      stable = 0
+    }
+    time.sleep(300)
+  }
+  let a = keys(first.assigned())
+  let b = keys(second.assigned())
+  assert(shared(a, b, 6), "{balancer}: a reads {a.join(" ")}, b reads {b.join(" ")}")
+  assert_eq(a.len(), 3)
+
+  // Every record read.
+  deadline = time.now_ms() + 5_000
+  while seen.len() < 60 and time.now_ms() < deadline {
+    seen = drain(read_a, seen)
+    seen = drain(read_b, seen)
+    time.sleep(50)
+  }
+  assert_eq(seen.len(), 60)
+
+  let d = kafka.describe_group(c, group)?
+  assert_eq(d.protocol, balancer)
+  assert_eq(d.members.len(), 2)
+
+  stop_a.send(true)
+  stop_b.send(true)
+  for _v in read_a {
+  }
+  for _v in read_b {
+  }
+  c.close()
+}
+
+fn test_cooperative_sticky_shares_partitions_between_two_members() -> ! {
+  two_members("cooperative-sticky")?
+}
+
+fn test_sticky_shares_partitions_between_two_members() -> ! {
+  two_members("sticky")?
+}
+
+fn test_range_shares_partitions_between_two_members() -> ! {
+  two_members("range")?
+}
+
+fn test_roundrobin_shares_partitions_between_two_members() -> ! {
+  two_members("roundrobin")?
+}
+
+// ================================================================ leaving and committing
+
+fn test_a_member_that_leaves_hands_its_partitions_back() -> ! {
+  let c = kafka.connect(settings())?
+  let name = fill(c, 4, 8)?
+  let group = unique("dispatch")
+  let a = kafka.join_group(c, group, [name])?
+  let b = kafka.join_group(c, group, [name])?
+  let stop_a: Channel[Bool] = channel(1)
+  let read_a: Channel[String] = channel(1_000)
+  let stop_b: Channel[Bool] = channel(1)
+  let read_b: Channel[String] = channel(1_000)
+  spawn poller(a, stop_a, read_a)
+  spawn poller(b, stop_b, read_b)
+  var seen: Map[String, Bool] = {}
+  var deadline = time.now_ms() + 20_000
+  while not shared(keys(a.assigned()), keys(b.assigned()), 4) and time.now_ms() < deadline {
+    seen = drain(read_a, seen)
+    seen = drain(read_b, seen)
+    time.sleep(100)
+  }
+  assert(shared(keys(a.assigned()), keys(b.assigned()), 4))
+
+  stop_b.send(true)
+  for _v in read_b {
+  }
+  deadline = time.now_ms() + 20_000
+  while a.assigned().len() < 4 and time.now_ms() < deadline {
+    seen = drain(read_a, seen)
+    time.sleep(100)
+  }
+  assert_eq(a.assigned().len(), 4)
+  stop_a.send(true)
+  for _v in read_a {
+  }
+  c.close()
+}
+
+fn test_auto_commit_lets_the_next_member_go_on() -> ! {
+  let c = kafka.connect(settings())?
+  let name = fill(c, 2, 10)?
+  let group = unique("dispatch")
+  let first = kafka.join_group(c, group, [name])?
+  var read = 0
+  var polls = 0
+  while read < 10 and polls < 50 {
+    read += first.poll()?.len()
+    polls += 1
+  }
+  assert_eq(read, 10)
+
+  // Closing commits what was read.
+  first.close()
+  let committed = kafka.fetch_committed(c, group, [])?
+  assert_eq((committed["{name}/0"] ?? 0) + (committed["{name}/1"] ?? 0), 10)
+
+  c.produce(kafka.record(name, "", "colis 10").to_partition(0))?
+  let next = kafka.join_group(c, group, [name])?
+  var got: List[String] = []
+  polls = 0
+  while got.len() < 1 and polls < 50 {
+    for r in next.poll()? {
+      got.push(r.text())
+    }
+    polls += 1
+  }
+  assert_eq(got.join(","), "colis 10")
+  next.close()
+  c.close()
+}
+
+fn test_auto_commit_runs_between_polls() -> ! {
+  let c = kafka.connect(settings())?
+  let name = fill(c, 1, 3)?
+  let group = unique("dispatch")
+  let cons = kafka.join_group(c, group, [name])?
+  var read = 0
+  var polls = 0
+  while read < 3 and polls < 50 {
+    read += cons.poll()?.len()
+    polls += 1
+  }
+
+  // No poll for a while: heartbeats and the commit go on by themselves.
+  time.sleep(1_000)
+  let committed = kafka.fetch_committed(c, group, [])?
+  assert_eq(committed["{name}/0"] ?? -1, 3)
+  let d = kafka.describe_group(c, group)?
+  assert_eq(d.state, "Stable")
+  cons.close()
+  c.close()
+}
+
+fn test_commits_by_hand() -> ! {
+  let c = kafka.connect(settings().without_auto_commit())?
+  let name = fill(c, 1, 5)?
+  let group = unique("dispatch")
+  let cons = kafka.join_group(c, group, [name])?
+  var records: List[kafka.Record] = []
+  var polls = 0
+  while records.len() < 5 and polls < 50 {
+    for r in cons.poll()? {
+      records.push(r)
+    }
+    polls += 1
+  }
+  cons.commit_records([records[0], records[2], records[1]])?
+  assert_eq(kafka.fetch_committed(c, group, [])? ["{name}/0"] ?? -1, 3)
+  cons.commit()?
+  assert_eq(kafka.fetch_committed(c, group, [])? ["{name}/0"] ?? -1, 5)
+
+  // Closing without auto commit commits nothing more.
+  cons.close()
+  assert_eq(kafka.fetch_committed(c, group, [])? ["{name}/0"] ?? -1, 5)
+  c.close()
+}
+
+fn test_a_static_member_keeps_its_name() -> ! {
+  let c = kafka.connect(settings().instance_id("depot-laval-1").in_rack("qc-east"))?
+  let name = fill(c, 1, 2)?
+  let group = unique("dispatch")
+  let cons = kafka.join_group(c, group, [name])?
+  var read = 0
+  var polls = 0
+  while read < 2 and polls < 50 {
+    read += cons.poll()?.len()
+    polls += 1
+  }
+  assert_eq(read, 2)
+  let d = kafka.describe_group(c, group)?
+  assert_eq(d.members[0].instance, "depot-laval-1")
+  assert_eq(d.members[0].client_id, "binx")
+  cons.close()
+  c.close()
+}
+
+fn test_a_group_member_of_a_topic_that_doesn_t_exist_waits() -> ! {
+  let c = kafka.connect(settings())?
+  let cons = kafka.join_group(c, unique("dispatch"), [unique("nowhere")])?
+  assert_eq(cons.poll()?.len(), 0)
+  assert_eq(cons.assigned().len(), 0)
+  cons.close()
+  c.close()
+}
+
+fn test_join_group_refuses_wrong_settings() -> ! {
+  let c = kafka.connect(settings())?
+  for wrong in ["", "x"] {
+    let topics = if wrong == "" { ["deliveries"] } else { [] }
+    let refused = kafka.join_group(c, wrong, topics) catch Invalid {
+      kafka.Consumer(channel())
+    }
+    refused.box.close()
+  }
+  let bad = kafka.connect(settings().balance_with(["fair"]))?
+  let r = kafka.join_group(bad, "dispatch", ["deliveries"]) catch e {
+    assert_eq(kind_name(e.kind), "Invalid")
+    assert(e.message.contains("not fair"))
+    kafka.Consumer(channel())
+  }
+  r.box.close()
+  bad.close()
+  c.close()
+}
