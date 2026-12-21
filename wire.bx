@@ -1,0 +1,514 @@
+/*
+  wire.bx: Kafka's encoding (https://kafka.apache.org/protocol).
+
+  Numbers are big-endian. Newer ("flexible") versions of each request
+  write lengths as unsigned varints plus one, and end each structure with
+  tagged fields. A Writer builds a request; a Reader takes an answer
+  apart, remembering when it ran past the end instead of failing at each
+  step, so a decoder checks once, at the end.
+
+  Contents:
+    the writer
+    the reader
+    checksums: CRC-32C
+    murmur2: the partitioner's hash, as Java's
+*/
+
+// ================================================================ the writer
+
+type Writer {
+  out: List[Int] = []
+
+  var fn int8(self, n: Int) {
+    self.out.push(n & 255)
+  }
+
+  var fn int16(self, n: Int) {
+    self.out.push((n >> 8) & 255)
+    self.out.push(n & 255)
+  }
+
+  var fn int32(self, n: Int) {
+    self.out.push((n >> 24) & 255)
+    self.out.push((n >> 16) & 255)
+    self.out.push((n >> 8) & 255)
+    self.out.push(n & 255)
+  }
+
+  var fn int64(self, n: Int) {
+    for i in 0..8 {
+      self.out.push((n >> (56 - 8 * i)) & 255)
+    }
+  }
+
+  var fn bool(self, b: Bool) {
+    self.out.push(if b { 1 } else { 0 })
+  }
+
+  // 7 bits a byte, lowest first, as unsigned.
+  var fn uvarint(self, n: Int) {
+    var v = n
+    while true {
+      let low = v & 127
+      v = (v >> 7) & 144115188075855871
+      if v == 0 {
+        self.out.push(low)
+        return
+      }
+      self.out.push(low | 128)
+    }
+  }
+
+  // Signed: zigzag first, so small negative numbers stay small.
+  var fn varint(self, n: Int) {
+    self.uvarint((n << 1) ^ (n >> 63))
+  }
+
+  var fn raw(self, b: Bytes) {
+    for i in 0..b.len() {
+      self.out.push(b.byte(i))
+    }
+  }
+
+  // A string with an int16 length (the older versions).
+  var fn string(self, s: String) {
+    let b = s.to_bytes()
+    self.int16(b.len())
+    self.raw(b)
+  }
+
+  // A string that may be null: none is a length of -1.
+  var fn nullable_string(self, s: String?) {
+    match s {
+      some(v) -> self.string(v)
+      none -> self.int16(-1)
+    }
+  }
+
+  // The flexible versions: the length plus one as a uvarint; 0 is null.
+  var fn compact_string(self, s: String) {
+    self.compact_bytes(s.to_bytes())
+  }
+
+  var fn compact_nullable_string(self, s: String?) {
+    match s {
+      some(v) -> self.compact_string(v)
+      none -> self.uvarint(0)
+    }
+  }
+
+  var fn compact_bytes(self, b: Bytes) {
+    self.uvarint(b.len() + 1)
+    self.raw(b)
+  }
+
+  // Bytes with a signed varint length, -1 for null (inside records).
+  var fn varbytes(self, b: Bytes?) {
+    match b {
+      some(v) -> {
+        self.varint(v.len())
+        self.raw(v)
+      }
+      none -> self.varint(-1)
+    }
+  }
+
+  var fn bytes32(self, b: Bytes) {
+    self.int32(b.len())
+    self.raw(b)
+  }
+
+  // An array's length: int32 in the older versions, uvarint + 1 in the
+  // flexible ones.
+  var fn array_len(self, n: Int, flexible: Bool) {
+    if flexible {
+      self.uvarint(n + 1)
+    } else {
+      self.int32(n)
+    }
+  }
+
+  var fn str(self, s: String, flexible: Bool) {
+    if flexible {
+      self.compact_string(s)
+    } else {
+      self.string(s)
+    }
+  }
+
+  var fn nullable_str(self, s: String?, flexible: Bool) {
+    if flexible {
+      self.compact_nullable_string(s)
+    } else {
+      self.nullable_string(s)
+    }
+  }
+
+  // No tagged fields: what this client writes at the end of every
+  // structure of a flexible version.
+  var fn tags(self, flexible: Bool) {
+    if flexible {
+      self.out.push(0)
+    }
+  }
+
+  fn len(self) -> Int {
+    self.out.len()
+  }
+
+  fn done(self) -> Bytes {
+    Bytes.from_list(self.out) ?? "".to_bytes()
+  }
+}
+
+fn writer() -> Writer {
+  Writer()
+}
+
+// ================================================================ the reader
+
+/*
+  A `var fn` can't give back a value, so each read moves the reader on
+  and leaves what it read in a field: `r.int32()`, then `r.n`. Numbers go
+  to `n`, strings to `s` (and `o` when they may be null), bytes to `data`
+  (and `odata`).
+*/
+type Reader {
+  b: Bytes
+  at: Int = 0
+
+  // Set when a read ran past the end, or a length made no sense.
+  bad: Bool = false
+
+  n: Int = 0
+  s: String = ""
+  o: String? = none
+  data: Bytes = "".to_bytes()
+  odata: Bytes? = none
+  ints: List[Int] = []
+
+  var fn int8(self) {
+    self.n = 0
+    if not self.has(1) {
+      self.bad = true
+      return
+    }
+    let v = self.b.byte(self.at)
+    self.at += 1
+    self.n = if v > 127 { v - 256 } else { v }
+  }
+
+  var fn int16(self) {
+    self.n = 0
+    if not self.has(2) {
+      self.bad = true
+      return
+    }
+    let v = (self.b.byte(self.at) << 8) | self.b.byte(self.at + 1)
+    self.at += 2
+    self.n = if v > 32767 { v - 65536 } else { v }
+  }
+
+  var fn int32(self) {
+    self.n = 0
+    if not self.has(4) {
+      self.bad = true
+      return
+    }
+    self.n = self.b.int32_be(self.at)
+    self.at += 4
+  }
+
+  // An unsigned 32-bit number (checksums).
+  var fn uint32(self) {
+    self.n = 0
+    if not self.has(4) {
+      self.bad = true
+      return
+    }
+    self.n = self.b.uint32_be(self.at)
+    self.at += 4
+  }
+
+  var fn int64(self) {
+    self.n = 0
+    if not self.has(8) {
+      self.bad = true
+      return
+    }
+    self.n = self.b.int64_be(self.at)
+    self.at += 8
+  }
+
+  // A bool: n is 1 or 0.
+  var fn bool(self) {
+    self.int8()
+    self.n = if self.n != 0 { 1 } else { 0 }
+  }
+
+  var fn uvarint(self) {
+    var v = 0
+    var shift = 0
+    self.n = 0
+    while shift < 64 {
+      if not self.has(1) {
+        self.bad = true
+        return
+      }
+      let x = self.b.byte(self.at)
+      self.at += 1
+      v = v | ((x & 127) << shift)
+      if x < 128 {
+        self.n = v
+        return
+      }
+      shift += 7
+    }
+    self.bad = true
+  }
+
+  var fn varint(self) {
+    self.uvarint()
+    let u = self.n
+    self.n = ((u >> 1) & 9223372036854775807) ^ -(u & 1)
+  }
+
+  // `count` bytes as they are, in data.
+  var fn raw(self, count: Int) {
+    self.data = "".to_bytes()
+    if count < 0 or not self.has(count) {
+      self.bad = true
+      return
+    }
+    self.data = self.b.slice(self.at, self.at + count)
+    self.at += count
+  }
+
+  // A string with an int16 length: s, and o (none for null).
+  var fn string(self) {
+    self.int16()
+    self.text(self.n)
+  }
+
+  // The flexible versions' string: the length plus one; 0 is null.
+  var fn compact_string(self) {
+    self.uvarint()
+    self.text(self.n - 1)
+  }
+
+  var fn str(self, flexible: Bool) {
+    if flexible {
+      self.compact_string()
+    } else {
+      self.string()
+    }
+  }
+
+  // Bytes with an int32 length (-1 null), or, flexible, a uvarint length
+  // plus one (0 null): data, and odata.
+  var fn bytes(self, flexible: Bool) {
+    var count = 0
+    if flexible {
+      self.uvarint()
+      count = self.n - 1
+    } else {
+      self.int32()
+      count = self.n
+    }
+    if count < 0 {
+      self.data = "".to_bytes()
+      self.odata = none
+      return
+    }
+    self.raw(count)
+    self.odata = self.data
+  }
+
+  // An array's length in n; -1 is a null array. A length larger than
+  // what's left can't be right (every item takes a byte at least), so
+  // it's refused before anything loops over it.
+  var fn array(self, flexible: Bool) {
+    if flexible {
+      self.uvarint()
+      self.n = self.n - 1
+    } else {
+      self.int32()
+    }
+    if self.n > self.b.len() - self.at {
+      self.bad = true
+      self.n = 0
+    }
+  }
+
+  // Bytes with a signed varint length (-1 null), in odata and data.
+  var fn varbytes(self) {
+    self.varint()
+    let count = self.n
+    if count < 0 {
+      self.data = "".to_bytes()
+      self.odata = none
+      return
+    }
+    self.raw(count)
+    self.odata = self.data
+  }
+
+  // An array of int32 (broker ids, partitions), in ints.
+  var fn int32s(self, flexible: Bool) {
+    self.array(flexible)
+    let count = self.n
+    var out: List[Int] = []
+    for _i in 0..count {
+      self.int32()
+      out.push(self.n)
+    }
+    self.ints = out
+  }
+
+  // Tagged fields: skipped, as this client asks for none it needs.
+  var fn tags(self, flexible: Bool) {
+    if not flexible {
+      return
+    }
+    self.uvarint()
+    let count = self.n
+    for _i in 0..count {
+      if self.bad {
+        return
+      }
+      self.uvarint()
+      self.uvarint()
+      self.raw(self.n)
+    }
+  }
+
+  // Moves on `count` bytes.
+  var fn skip(self, count: Int) {
+    if count < 0 or not self.has(count) {
+      self.bad = true
+      return
+    }
+    self.at += count
+  }
+
+  fn left(self) -> Int {
+    self.b.len() - self.at
+  }
+
+  // Whether `count` more bytes are there. A reader that ran short is
+  // marked bad by `short`.
+  private fn has(self, count: Int) -> Bool {
+    self.at + count <= self.b.len()
+  }
+
+  private var fn text(self, count: Int) {
+    self.s = ""
+    self.o = none
+    if count < 0 {
+      return
+    }
+    self.raw(count)
+    match self.data.to_string() {
+      some(v) -> {
+        self.s = v
+        self.o = v
+      }
+      none -> self.bad = true
+    }
+  }
+}
+
+fn reader(b: Bytes) -> Reader {
+  Reader(b: b)
+}
+
+// ================================================================ checksums: CRC-32C
+
+// CRC-32C (Castagnoli), as record batches carry it.
+fn crc32c(b: Bytes, from: Int, to: Int) -> Int {
+  var c = 4294967295
+  for i in from..to {
+    c = CRC32C_TABLE[(c ^ b.byte(i)) & 255] ^ (c >> 8)
+  }
+  c ^ 4294967295
+}
+
+let CRC32C_TABLE = [
+  0, 4067132163, 3778769143, 324072436, 3348797215, 904991772, 648144872, 3570033899,
+  2329499855, 2024987596, 1809983544, 2575936315, 1296289744, 3207089363, 2893594407, 1578318884,
+  274646895, 3795141740, 4049975192, 51262619, 3619967088, 632279923, 922689671, 3298075524,
+  2592579488, 1760304291, 2075979607, 2312596564, 1562183871, 2943781820, 3156637768, 1313733451,
+  549293790, 3537243613, 3246849577, 871202090, 3878099393, 357341890, 102525238, 4101499445,
+  2858735121, 1477399826, 1264559846, 3107202533, 1845379342, 2677391885, 2361733625, 2125378298,
+  820201905, 3263744690, 3520608582, 598981189, 4151959214, 85089709, 373468761, 3827903834,
+  3124367742, 1213305469, 1526817161, 2842354314, 2107672161, 2412447074, 2627466902, 1861252501,
+  1098587580, 3004210879, 2688576843, 1378610760, 2262928035, 1955203488, 1742404180, 2511436119,
+  3416409459, 969524848, 714683780, 3639785095, 205050476, 4266873199, 3976438427, 526918040,
+  1361435347, 2739821008, 2954799652, 1114974503, 2529119692, 1691668175, 2005155131, 2247081528,
+  3690758684, 697762079, 986182379, 3366744552, 476452099, 3993867776, 4250756596, 255256311,
+  1640403810, 2477592673, 2164122517, 1922457750, 2791048317, 1412925310, 1197962378, 3037525897,
+  3944729517, 427051182, 170179418, 4165941337, 746937522, 3740196785, 3451792453, 1070968646,
+  1905808397, 2213795598, 2426610938, 1657317369, 3053634322, 1147748369, 1463399397, 2773627110,
+  4215344322, 153784257, 444234805, 3893493558, 1021025245, 3467647198, 3722505002, 797665321,
+  2197175160, 1889384571, 1674398607, 2443626636, 1164749927, 3070701412, 2757221520, 1446797203,
+  137323447, 4198817972, 3910406976, 461344835, 3484808360, 1037989803, 781091935, 3705997148,
+  2460548119, 1623424788, 1939049696, 2180517859, 1429367560, 2807687179, 3020495871, 1180866812,
+  410100952, 3927582683, 4182430767, 186734380, 3756733383, 763408580, 1053836080, 3434856499,
+  2722870694, 1344288421, 1131464017, 2971354706, 1708204729, 2545590714, 2229949006, 1988219213,
+  680717673, 3673779818, 3383336350, 1002577565, 4010310262, 493091189, 238226049, 4233660802,
+  2987750089, 1082061258, 1395524158, 2705686845, 1972364758, 2279892693, 2494862625, 1725896226,
+  952904198, 3399985413, 3656866545, 731699698, 4283874585, 222117402, 510512622, 3959836397,
+  3280807620, 837199303, 582374963, 3504198960, 68661723, 4135334616, 3844915500, 390545967,
+  1230274059, 3141532936, 2825850620, 1510247935, 2395924756, 2091215383, 1878366691, 2644384480,
+  3553878443, 565732008, 854102364, 3229815391, 340358836, 3861050807, 4117890627, 119113024,
+  1493875044, 2875275879, 3090270611, 1247431312, 2660249211, 1828433272, 2141937292, 2378227087,
+  3811616794, 291187481, 34330861, 4032846830, 615137029, 3603020806, 3314634738, 939183345,
+  1776939221, 2609017814, 2295496738, 2058945313, 2926798794, 1545135305, 1330124605, 3173225534,
+  4084100981, 17165430, 307568514, 3762199681, 888469610, 3332340585, 3587147933, 665062302,
+  2042050490, 2346497209, 2559330125, 1793573966, 3190661285, 1279665062, 1595330642, 2910671697
+]
+
+// ================================================================ murmur2
+
+/*
+  murmur2, as Java's Kafka client hashes a record's key to choose its
+  partition, so a key lands on the same partition whichever client wrote
+  it. All arithmetic is on 32 bits.
+*/
+fn murmur2(key: Bytes) -> Int {
+  let m = 1540483477
+  let length = key.len()
+  var h = (-1756908916 ^ length) & 4294967295
+  let whole = length / 4
+  for i in 0..whole {
+    let at = i * 4
+    var k = key.byte(at) | (key.byte(at + 1) << 8) | (key.byte(at + 2) << 16) | (key.byte(at + 3) << 24)
+    k = (k * m) & 4294967295
+    k = k ^ (k >> 24)
+    k = (k * m) & 4294967295
+    h = (h * m) & 4294967295
+    h = h ^ k
+  }
+
+  let rest = length % 4
+  let at = whole * 4
+  if rest == 3 {
+    h = h ^ (key.byte(at + 2) << 16)
+  }
+  if rest >= 2 {
+    h = h ^ (key.byte(at + 1) << 8)
+  }
+  if rest >= 1 {
+    h = h ^ key.byte(at)
+    h = (h * m) & 4294967295
+  }
+
+  h = h ^ (h >> 13)
+  h = (h * m) & 4294967295
+  h ^ (h >> 15)
+}
+
+// The partition Java's default partitioner gives a key.
+fn key_partition(key: Bytes, partitions: Int) -> Int {
+  (murmur2(key) & 2147483647) % partitions
+}

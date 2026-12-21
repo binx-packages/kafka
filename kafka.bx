@@ -1,0 +1,5099 @@
+/*
+  kafka.bx: a Kafka client in BinX. It works with Apache Kafka 2.8 and
+  newer, Redpanda, Amazon MSK, Confluent Cloud and other brokers that speak
+  Kafka's protocol.
+
+    let client = kafka.connect(kafka.brokers(["127.0.0.1:9092"]))?
+    client.produce(kafka.record("orders", "montreal-1", "{...}"))?
+
+  How it works: a client is a process that knows the cluster (its brokers,
+  topics, partitions and their leaders) and keeps connections to the
+  brokers, one per kind of work (produce, fetch, everything else), so a
+  long fetch never holds up a produce. Each connection is a process too:
+  it agrees on the protocol versions with its broker once, logs in (SASL),
+  then sends requests one after another. A `Client` value only holds the
+  channels to those processes, so it can be copied to any process.
+
+  Contents:
+    settings
+    failures: Kafka's error codes
+    connections
+    the client process
+    metadata
+    admin: topics, offsets, groups
+    records and headers
+    writing a batch
+    reading batches
+    compression
+    the producer
+*/
+
+import base64
+import crypto
+import env
+import gzip
+import math
+import net
+import time
+import tls
+import wire
+
+// ================================================================ settings
+
+// How to log in. `kafka.plain`, `kafka.scram_sha256` and
+// `kafka.scram_sha512` make them.
+enum Sasl {
+  NoLogin
+  Plain(user: String, password: String)
+  Scram(user: String, password: String, bits: Int)
+  OAuthBearer(token: String)
+}
+
+/*
+  Everything a client can be told. `kafka.brokers([...])` gives the
+  defaults; the methods below change one setting each. The defaults are
+  franz-go's and the Java client's, unless a comment says otherwise.
+*/
+type Settings {
+  seeds: List[String]
+  id: String = "binx"
+
+  // TLS: `secure` on, with the authorities to trust ("" for this
+  // computer's) and a client certificate for mTLS.
+  secure: Bool = false
+  ca: String = ""
+  cert: String = ""
+  key: String = ""
+
+  #[Sensitive]
+  login: Sasl = NoLogin
+
+  dial_ms: Int = 10_000
+  request_ms: Int = 30_000
+
+  // How long metadata is trusted before it's asked for again.
+  metadata_ms: Int = 300_000
+
+  // Whether asking for a topic that doesn't exist creates it (if the
+  // brokers allow it). Off, as in franz-go: create topics on purpose.
+  auto_create: Bool = false
+
+  // Retries of a request that failed for a reason that passes (a leader
+  // moving, a broker restarting): how many, and the wait between them,
+  // doubling from `backoff_ms` to `max_backoff_ms`.
+  retries: Int = 20
+  backoff_ms: Int = 100
+  max_backoff_ms: Int = 1_000
+
+  // Producing.
+  acks: Int = -1
+  idempotent: Bool = true
+  linger: Int = 0
+  batch_bytes: Int = 1_000_000
+  max_buffered: Int = 10_000
+  compression: String = "none"
+  compression_level: Int = 0
+  delivery_ms: Int = 120_000
+  partitioner: String = "sticky"
+
+  // Consuming.
+  max_wait_ms: Int = 5_000
+  min_bytes: Int = 1
+  max_bytes: Int = 50_000_000
+  partition_bytes: Int = 1_000_000
+  read_committed: Bool = false
+  reset_to_end: Bool = false
+
+  // Consumer groups.
+  session_ms: Int = 45_000
+  rebalance_ms: Int = 60_000
+  heartbeat_ms: Int = 3_000
+  balancers: List[String] = ["cooperative-sticky"]
+  auto_commit: Bool = true
+  commit_every_ms: Int = 5_000
+  instance: String = ""
+  rack: String = ""
+
+  // The name this client gives the brokers (their logs and quotas).
+  fn client_id(self, name: String) -> Settings {
+    var s = self
+    s.id = name
+    s
+  }
+
+  // TLS, trusting this computer's authorities.
+  fn with_tls(self) -> Settings {
+    var s = self
+    s.secure = true
+    s
+  }
+
+  // TLS, trusting the authorities in `ca_file` (PEM).
+  fn trusting(self, ca_file: String) -> Settings {
+    var s = self
+    s.secure = true
+    s.ca = ca_file
+    s
+  }
+
+  // A client certificate (mTLS), with its key: PEM files.
+  fn with_cert(self, cert_file: String, key_file: String) -> Settings {
+    var s = self
+    s.secure = true
+    s.cert = cert_file
+    s.key = key_file
+    s
+  }
+
+  fn with_login(self, login: Sasl) -> Settings {
+    var s = self
+    s.login = login
+    s
+  }
+
+  // Time limits: to connect (with TLS and login), and for an answer.
+  fn dial_timeout(self, ms: Int) -> Settings {
+    var s = self
+    s.dial_ms = positive(ms, 10_000)
+    s
+  }
+
+  fn request_timeout(self, ms: Int) -> Settings {
+    var s = self
+    s.request_ms = positive(ms, 30_000)
+    s
+  }
+
+  fn metadata_max_age(self, ms: Int) -> Settings {
+    var s = self
+    s.metadata_ms = positive(ms, 300_000)
+    s
+  }
+
+  fn allow_auto_topic_creation(self) -> Settings {
+    var s = self
+    s.auto_create = true
+    s
+  }
+
+  fn retry(self, times: Int, backoff_ms: Int, max_backoff_ms: Int) -> Settings {
+    var s = self
+    s.retries = if times >= 0 { times } else { 0 }
+    s.backoff_ms = positive(backoff_ms, 100)
+    s.max_backoff_ms = positive(max_backoff_ms, 1_000)
+    s
+  }
+
+  // acks: -1 all in-sync replicas (the default), 1 the leader, 0 none.
+  // Idempotent writes need -1; anything else turns them off.
+  fn required_acks(self, n: Int) -> Settings {
+    var s = self
+    s.acks = n
+    if n != -1 {
+      s.idempotent = false
+    }
+    s
+  }
+
+  // Without idempotence a retried batch can be written twice.
+  fn without_idempotence(self) -> Settings {
+    var s = self
+    s.idempotent = false
+    s
+  }
+
+  // How long a batch waits for more records before it's sent. 0 sends
+  // at once; records still gather while a request is on its way.
+  fn linger_ms(self, ms: Int) -> Settings {
+    var s = self
+    s.linger = if ms >= 0 { ms } else { 0 }
+    s
+  }
+
+  fn batch_max_bytes(self, n: Int) -> Settings {
+    var s = self
+    s.batch_bytes = positive(n, 1_000_000)
+    s
+  }
+
+  // How many records may wait to be sent before `produce` waits too.
+  fn max_buffered_records(self, n: Int) -> Settings {
+    var s = self
+    s.max_buffered = positive(n, 10_000)
+    s
+  }
+
+  // "none", "gzip", "snappy", "lz4" or "zstd", with a level (0 for the
+  // codec's default).
+  fn compress(self, codec: String, level: Int) -> Settings {
+    var s = self
+    s.compression = codec
+    s.compression_level = level
+    s
+  }
+
+  // How long a record may take to be written, retries included, before
+  // `produce` gives up. 0: no limit.
+  fn delivery_timeout(self, ms: Int) -> Settings {
+    var s = self
+    s.delivery_ms = if ms >= 0 { ms } else { 0 }
+    s
+  }
+
+  /*
+    Where a record without a partition goes:
+      "sticky"       records without a key fill one partition's batch,
+                     then the next (the default, as Java and franz-go);
+                     a key goes by its murmur2 hash, as Java's.
+      "round-robin"  one partition after the other, keys ignored.
+      "hash"         by key (murmur2); no key: sticky.
+  */
+  fn partition_by(self, how: String) -> Settings {
+    var s = self
+    s.partitioner = how
+    s
+  }
+
+  // Fetching: the longest a fetch waits for `min_bytes`, and the most
+  // one fetch and one partition bring back.
+  fn fetch(self, max_wait_ms: Int, min_bytes: Int, max_bytes: Int, partition_bytes: Int) -> Settings {
+    var s = self
+    s.max_wait_ms = positive(max_wait_ms, 5_000)
+    s.min_bytes = positive(min_bytes, 1)
+    s.max_bytes = positive(max_bytes, 50_000_000)
+    s.partition_bytes = positive(partition_bytes, 1_000_000)
+    s
+  }
+
+  // Only records of committed transactions.
+  fn only_committed(self) -> Settings {
+    var s = self
+    s.read_committed = true
+    s
+  }
+
+  // Where to start a partition that has no committed offset: the
+  // newest records ("end") or the oldest ("start", the default).
+  fn reset_offset(self, where_to: String) -> Settings {
+    var s = self
+    s.reset_to_end = where_to == "end"
+    s
+  }
+
+  fn group_timeouts(self, session_ms: Int, rebalance_ms: Int, heartbeat_ms: Int) -> Settings {
+    var s = self
+    s.session_ms = positive(session_ms, 45_000)
+    s.rebalance_ms = positive(rebalance_ms, 60_000)
+    s.heartbeat_ms = positive(heartbeat_ms, 3_000)
+    s
+  }
+
+  // The ways to share partitions, preferred first: "cooperative-sticky",
+  // "sticky", "range", "roundrobin".
+  fn balance_with(self, names: List[String]) -> Settings {
+    var s = self
+    s.balancers = names
+    s
+  }
+
+  // Offsets are committed only when the program commits them.
+  fn without_auto_commit(self) -> Settings {
+    var s = self
+    s.auto_commit = false
+    s
+  }
+
+  fn auto_commit_every(self, ms: Int) -> Settings {
+    var s = self
+    s.commit_every_ms = positive(ms, 5_000)
+    s
+  }
+
+  // A static member (KIP-345): a restart within the session timeout
+  // keeps its partitions without a rebalance.
+  fn instance_id(self, id: String) -> Settings {
+    var s = self
+    s.instance = id
+    s
+  }
+
+  fn in_rack(self, rack: String) -> Settings {
+    var s = self
+    s.rack = rack
+    s
+  }
+}
+
+// The brokers to start from, "host:port" each; the client learns the
+// others from them.
+fn brokers(seeds: List[String]) -> Settings {
+  Settings(seeds: seeds)
+}
+
+fn plain(user: String, password: String) -> Sasl {
+  Plain(user, password)
+}
+
+fn scram_sha256(user: String, password: String) -> Sasl {
+  Scram(user, password, 256)
+}
+
+fn scram_sha512(user: String, password: String) -> Sasl {
+  Scram(user, password, 512)
+}
+
+fn oauth_bearer(token: String) -> Sasl {
+  OAuthBearer(token)
+}
+
+/*
+  Settings from the environment:
+
+    KAFKA_BROKERS            host:port,host:port (required)
+    KAFKA_CLIENT_ID
+    KAFKA_TLS                true for TLS with this computer's authorities
+    KAFKA_CA_FILE            TLS, trusting these authorities
+    KAFKA_CERT_FILE, KAFKA_KEY_FILE      a client certificate
+    KAFKA_SASL_MECHANISM     PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 or OAUTHBEARER
+    KAFKA_USERNAME, KAFKA_PASSWORD       for PLAIN and SCRAM
+    KAFKA_TOKEN              for OAUTHBEARER
+    KAFKA_COMPRESSION        none, gzip, snappy, lz4, zstd
+    KAFKA_ACKS               all (default), 1 or 0
+    KAFKA_LINGER_MS
+
+  Fails with Invalid naming every variable that's missing or wrong.
+*/
+fn from_env() -> Settings! {
+  var problems: List[String] = []
+  let list = env.get("KAFKA_BROKERS") ?? ""
+  if list == "" {
+    problems.push("KAFKA_BROKERS is missing (host:port,host:port)")
+  }
+  var seeds: List[String] = []
+  for b in list.split(",") {
+    if b.trim() != "" {
+      seeds.push(b.trim())
+    }
+  }
+  var s = brokers(seeds)
+
+  let id = env.get("KAFKA_CLIENT_ID") ?? ""
+  if id != "" {
+    s = s.client_id(id)
+  }
+  if (env.get("KAFKA_TLS") ?? "") == "true" {
+    s = s.with_tls()
+  }
+  let ca = env.get("KAFKA_CA_FILE") ?? ""
+  if ca != "" {
+    s = s.trusting(ca)
+  }
+  let cert = env.get("KAFKA_CERT_FILE") ?? ""
+  let key = env.get("KAFKA_KEY_FILE") ?? ""
+  if cert != "" or key != "" {
+    if cert == "" or key == "" {
+      problems.push("KAFKA_CERT_FILE and KAFKA_KEY_FILE go together")
+    }
+    s = s.with_cert(cert, key)
+  }
+
+  let mechanism = (env.get("KAFKA_SASL_MECHANISM") ?? "").upper()
+  let user = env.get("KAFKA_USERNAME") ?? ""
+  let password = env.get("KAFKA_PASSWORD") ?? ""
+  if mechanism == "PLAIN" or mechanism.starts_with("SCRAM") {
+    if user == "" {
+      problems.push("KAFKA_USERNAME is missing (KAFKA_SASL_MECHANISM is {mechanism})")
+    }
+    if password == "" {
+      problems.push("KAFKA_PASSWORD is missing (KAFKA_SASL_MECHANISM is {mechanism})")
+    }
+  }
+  if mechanism == "PLAIN" {
+    s = s.with_login(plain(user, password))
+  } else if mechanism == "SCRAM-SHA-256" {
+    s = s.with_login(scram_sha256(user, password))
+  } else if mechanism == "SCRAM-SHA-512" {
+    s = s.with_login(scram_sha512(user, password))
+  } else if mechanism == "OAUTHBEARER" {
+    let token = env.get("KAFKA_TOKEN") ?? ""
+    if token == "" {
+      problems.push("KAFKA_TOKEN is missing (KAFKA_SASL_MECHANISM is OAUTHBEARER)")
+    }
+    s = s.with_login(oauth_bearer(token))
+  } else if mechanism != "" {
+    problems.push("KAFKA_SASL_MECHANISM is PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 or OAUTHBEARER, not {mechanism}")
+  }
+
+  let codec = env.get("KAFKA_COMPRESSION") ?? ""
+  if codec != "" {
+    if not is_codec(codec) {
+      problems.push("KAFKA_COMPRESSION is none, gzip, snappy, lz4 or zstd, not {codec}")
+    }
+    s = s.compress(codec, 0)
+  }
+  let acks = env.get("KAFKA_ACKS") ?? ""
+  if acks == "1" {
+    s = s.required_acks(1)
+  } else if acks == "0" {
+    s = s.required_acks(0)
+  } else if acks != "" and acks != "all" and acks != "-1" {
+    problems.push("KAFKA_ACKS is all, 1 or 0, not {acks}")
+  }
+  let linger = env.get("KAFKA_LINGER_MS") ?? ""
+  if linger != "" {
+    match linger.to_int() {
+      some(ms) -> s = s.linger_ms(ms)
+      none -> problems.push("KAFKA_LINGER_MS is a number of milliseconds, not {linger}")
+    }
+  }
+
+  if problems.len() > 0 {
+    return Invalid("kafka: {problems.join("; ")}")
+  }
+  s
+}
+
+private fn is_codec(name: String) -> Bool {
+  name == "none" or name == "gzip" or name == "snappy" or name == "lz4" or name == "zstd"
+}
+
+private fn positive(n: Int, otherwise: Int) -> Int {
+  if n > 0 { n } else { otherwise }
+}
+
+// ================================================================ failures: Kafka's error codes
+
+/*
+  Kafka's error codes, by number: its name, and whether trying again can
+  work (a leader moving, a coordinator loading). Names are Kafka's own,
+  so they can be looked up.
+*/
+let CODES = [
+  "UNKNOWN_SERVER_ERROR", "NONE", "OFFSET_OUT_OF_RANGE", "CORRUPT_MESSAGE", "UNKNOWN_TOPIC_OR_PARTITION",
+  "INVALID_FETCH_SIZE", "LEADER_NOT_AVAILABLE", "NOT_LEADER_OR_FOLLOWER", "REQUEST_TIMED_OUT", "BROKER_NOT_AVAILABLE",
+  "REPLICA_NOT_AVAILABLE", "MESSAGE_TOO_LARGE", "STALE_CONTROLLER_EPOCH", "OFFSET_METADATA_TOO_LARGE", "NETWORK_EXCEPTION",
+  "COORDINATOR_LOAD_IN_PROGRESS", "COORDINATOR_NOT_AVAILABLE", "NOT_COORDINATOR", "INVALID_TOPIC_EXCEPTION", "RECORD_LIST_TOO_LARGE",
+  "NOT_ENOUGH_REPLICAS", "NOT_ENOUGH_REPLICAS_AFTER_APPEND", "INVALID_REQUIRED_ACKS", "ILLEGAL_GENERATION", "INCONSISTENT_GROUP_PROTOCOL",
+  "INVALID_GROUP_ID", "UNKNOWN_MEMBER_ID", "INVALID_SESSION_TIMEOUT", "REBALANCE_IN_PROGRESS", "INVALID_COMMIT_OFFSET_SIZE",
+  "TOPIC_AUTHORIZATION_FAILED", "GROUP_AUTHORIZATION_FAILED", "CLUSTER_AUTHORIZATION_FAILED", "INVALID_TIMESTAMP", "UNSUPPORTED_SASL_MECHANISM",
+  "ILLEGAL_SASL_STATE", "UNSUPPORTED_VERSION", "TOPIC_ALREADY_EXISTS", "INVALID_PARTITIONS", "INVALID_REPLICATION_FACTOR",
+  "INVALID_REPLICA_ASSIGNMENT", "INVALID_CONFIG", "NOT_CONTROLLER", "INVALID_REQUEST", "UNSUPPORTED_FOR_MESSAGE_FORMAT",
+  "POLICY_VIOLATION", "OUT_OF_ORDER_SEQUENCE_NUMBER", "DUPLICATE_SEQUENCE_NUMBER", "INVALID_PRODUCER_EPOCH", "INVALID_TXN_STATE",
+  "INVALID_PRODUCER_ID_MAPPING", "INVALID_TRANSACTION_TIMEOUT", "CONCURRENT_TRANSACTIONS", "TRANSACTION_COORDINATOR_FENCED", "TRANSACTIONAL_ID_AUTHORIZATION_FAILED",
+  "SECURITY_DISABLED", "OPERATION_NOT_ATTEMPTED", "KAFKA_STORAGE_ERROR", "LOG_DIR_NOT_FOUND", "SASL_AUTHENTICATION_FAILED",
+  "UNKNOWN_PRODUCER_ID", "REASSIGNMENT_IN_PROGRESS", "DELEGATION_TOKEN_AUTH_DISABLED", "DELEGATION_TOKEN_NOT_FOUND", "DELEGATION_TOKEN_OWNER_MISMATCH",
+  "DELEGATION_TOKEN_REQUEST_NOT_ALLOWED", "DELEGATION_TOKEN_AUTHORIZATION_FAILED", "DELEGATION_TOKEN_EXPIRED", "INVALID_PRINCIPAL_TYPE", "NON_EMPTY_GROUP",
+  "GROUP_ID_NOT_FOUND", "FETCH_SESSION_ID_NOT_FOUND", "INVALID_FETCH_SESSION_EPOCH", "LISTENER_NOT_FOUND", "TOPIC_DELETION_DISABLED",
+  "FENCED_LEADER_EPOCH", "UNKNOWN_LEADER_EPOCH", "UNSUPPORTED_COMPRESSION_TYPE", "STALE_BROKER_EPOCH", "OFFSET_NOT_AVAILABLE",
+  "MEMBER_ID_REQUIRED", "PREFERRED_LEADER_NOT_AVAILABLE", "GROUP_MAX_SIZE_REACHED", "FENCED_INSTANCE_ID", "ELIGIBLE_LEADERS_NOT_AVAILABLE",
+  "ELECTION_NOT_NEEDED", "NO_REASSIGNMENT_IN_PROGRESS", "GROUP_SUBSCRIBED_TO_TOPIC", "INVALID_RECORD", "UNSTABLE_OFFSET_COMMIT",
+  "THROTTLING_QUOTA_EXCEEDED", "PRODUCER_FENCED", "RESOURCE_NOT_FOUND", "DUPLICATE_RESOURCE", "UNACCEPTABLE_CREDENTIAL",
+  "INCONSISTENT_VOTER_SET", "INVALID_UPDATE_VERSION", "FEATURE_UPDATE_FAILED", "PRINCIPAL_DESERIALIZATION_FAILURE", "SNAPSHOT_NOT_FOUND",
+  "POSITION_OUT_OF_RANGE", "UNKNOWN_TOPIC_ID", "DUPLICATE_BROKER_REGISTRATION", "BROKER_ID_NOT_REGISTERED", "INCONSISTENT_TOPIC_ID",
+  "INCONSISTENT_CLUSTER_ID", "TRANSACTIONAL_ID_NOT_FOUND", "FETCH_SESSION_TOPIC_ID_ERROR", "INELIGIBLE_REPLICA", "NEW_LEADER_ELECTED",
+  "OFFSET_MOVED_TO_TIERED_STORAGE", "FENCED_MEMBER_EPOCH", "UNRELEASED_INSTANCE_ID", "UNSUPPORTED_ASSIGNOR", "STALE_MEMBER_EPOCH"
+]
+
+// The codes worth trying again, as Kafka marks them retriable.
+let RETRIABLE = [2, 3, 5, 6, 7, 9, 13, 14, 15, 16, 19, 20, 41, 51, 56, 70, 71, 72, 74, 75, 78, 80, 83, 88, 89, 100, 103, 106]
+
+// Kafka's name for an error code: "NOT_LEADER_OR_FOLLOWER".
+fn code_name(code: Int) -> String {
+  if code >= -1 and code < CODES.len() - 1 {
+    return CODES[code + 1]
+  }
+  "UNKNOWN_ERROR_{code}"
+}
+
+fn retriable(code: Int) -> Bool {
+  for c in RETRIABLE {
+    if c == code {
+      return true
+    }
+  }
+  false
+}
+
+/*
+  A failure for an error code, of the kind that fits: retriable ones are
+  Unavailable (with "retry": "yes"), a missing topic NotFound, an existing
+  one Conflict, refusals Forbidden or Unauthorized, wrong requests
+  Invalid. Every one carries the code and its name in its fields.
+*/
+fn failure(code: Int, what: String) -> ! {
+  let name = code_name(code)
+  let message = "kafka: {what}: {name}"
+  let fields = {"code": "{code}", "name": name}
+  if retriable(code) {
+    var f = fields
+    f["retry"] = "yes"
+    if code == 3 {
+      return NotFound(message, f)
+    }
+    return Unavailable(message, f)
+  }
+  if code == 36 or code == 92 or code == 68 {
+    return Conflict(message, fields)
+  }
+  if code == 29 or code == 30 or code == 31 or code == 53 {
+    return Forbidden(message, fields)
+  }
+  if code == 58 or code == 33 or code == 34 or code == 93 {
+    return Unauthorized(message, fields)
+  }
+  if code == 69 or code == 91 or code == 100 or code == 105 {
+    return NotFound(message, fields)
+  }
+  if (code >= 17 and code <= 28) or (code >= 37 and code <= 44) or code == 4 or code == 10 or code == 87 {
+    return Invalid(message, fields)
+  }
+  Failed(message, fields)
+}
+
+// ================================================================ connections
+
+/*
+  The APIs this client uses: their key, and the versions it can write
+  (the oldest is where each became "flexible", Kafka 2.8 and newer).
+*/
+let PRODUCE = 0
+let FETCH = 1
+let LIST_OFFSETS = 2
+let METADATA = 3
+let OFFSET_COMMIT = 8
+let OFFSET_FETCH = 9
+let FIND_COORDINATOR = 10
+let JOIN_GROUP = 11
+let HEARTBEAT = 12
+let LEAVE_GROUP = 13
+let SYNC_GROUP = 14
+let DESCRIBE_GROUPS = 15
+let LIST_GROUPS = 16
+let SASL_HANDSHAKE = 17
+let API_VERSIONS = 18
+let CREATE_TOPICS = 19
+let DELETE_TOPICS = 20
+let DELETE_RECORDS = 21
+let INIT_PRODUCER_ID = 22
+let DESCRIBE_CONFIGS = 32
+let SASL_AUTHENTICATE = 36
+let CREATE_PARTITIONS = 37
+let DELETE_GROUPS = 42
+let INCREMENTAL_ALTER_CONFIGS = 44
+let OFFSET_DELETE = 47
+
+// The lanes a broker's connections are kept in.
+let GENERAL = 0
+let PRODUCING = 1
+let FETCHING = 2
+
+// The first version where a request (and its answer) is flexible.
+private fn flexible_from(api: Int) -> Int {
+  match api {
+    0 -> 9
+    1 -> 12
+    2 -> 6
+    3 -> 9
+    8 -> 8
+    9 -> 6
+    10 -> 3
+    11 -> 6
+    12 -> 4
+    13 -> 4
+    14 -> 4
+    15 -> 5
+    16 -> 3
+    18 -> 3
+    19 -> 5
+    20 -> 4
+    21 -> 2
+    22 -> 2
+    32 -> 4
+    36 -> 2
+    37 -> 2
+    42 -> 2
+    44 -> 1
+    _ -> 1_000
+  }
+}
+
+fn is_flexible(api: Int, version: Int) -> Bool {
+  version >= flexible_from(api)
+}
+
+// A connection to a broker, plain or TLS.
+enum Link {
+  OverTcp(c: net.Conn)
+  OverTls(c: tls.Conn)
+
+  fn send(self, data: Bytes) -> Bool {
+    match self {
+      OverTcp(c) -> c.write_bytes(data)
+      OverTls(c) -> c.write_bytes(data)
+    }
+  }
+
+  fn read_within(self, ms: Int) -> Bytes?! {
+    match self {
+      OverTcp(c) -> c.read_bytes_within(ms)
+      OverTls(c) -> c.read_bytes_within(ms)
+    }
+  }
+
+  fn close(self) {
+    match self {
+      OverTcp(c) -> c.close()
+      OverTls(c) -> c.close()
+    }
+  }
+}
+
+/*
+  A request for a connection process: which API, the versions this
+  client can write, and how to write the body for the version agreed.
+  The answer comes back on `reply`.
+*/
+type Call {
+  api: Int
+  min: Int
+  max: Int
+  build: fn(Int) -> Bytes
+  timeout_ms: Int
+  reply: Channel[Got!]
+
+  // acks 0: the broker sends nothing back, so nothing is read.
+  no_answer: Bool = false
+}
+
+// An answer: the version it was asked in, and its body.
+type Got {
+  version: Int
+  body: Bytes
+}
+
+// A failure as a result to send on a reply channel, its kind kept.
+fn carry(e: Error) -> Got! {
+  return e
+}
+
+// A broker's address.
+type Address {
+  host: String
+  port: Int
+
+  fn text(self) -> String {
+    "{self.host}:{self.port}"
+  }
+}
+
+fn parse_address(text: String) -> Address! {
+  let at = last_colon(text)
+  if at < 1 {
+    return Invalid("kafka: a broker is host:port, not {text}")
+  }
+  let port = text.slice(at + 1, text.len()).to_int() ?? 0
+  if port < 1 or port > 65535 {
+    return Invalid("kafka: a broker is host:port, not {text}")
+  }
+  var host = text.slice(0, at)
+  if host.starts_with("[") and host.ends_with("]") {
+    host = host.slice(1, host.len() - 1)
+  }
+  Address(host, port)
+}
+
+private fn last_colon(text: String) -> Int {
+  var at = -1
+  for i in 0..text.len() {
+    if text.byte(i) == 58 {
+      at = i
+    }
+  }
+  at
+}
+
+/*
+  A connection process: connects when the first call comes, agrees on
+  versions, logs in, then answers calls one after another. A connection
+  that breaks is dropped; the next call connects again.
+*/
+private fn connection(where_to: Address, s: Settings, calls: Channel[Call]) {
+  var link: Link? = none
+  var versions: Map[Int, Int] = {}
+  var serial = 0
+
+  for c in calls {
+    match link {
+      some(_) -> {}
+      none -> {
+        match open(where_to, s) {
+          ok(opened) -> {
+            link = opened.link
+            versions = opened.versions
+            serial = opened.serial
+          }
+          err(e) -> {
+            c.reply.send(carry(e))
+            continue
+          }
+        }
+      }
+    }
+    let l = link ?? panic("no link")
+
+    // The newest version both sides know.
+    let top = versions[c.api] ?? -1
+    let version = if top < c.max { top } else { c.max }
+    if version < c.min {
+      let old: Got! = Invalid("kafka: the broker at {where_to.text()} doesn't speak API {c.api} at version {c.min} or newer (Kafka 2.8 or newer is needed)")
+      c.reply.send(old)
+      continue
+    }
+
+    serial += 1
+    let build = c.build
+    let got = exchange_or_send(l, c.api, version, serial, s.id, build(version), c.timeout_ms, c.no_answer)
+    match got {
+      ok(body) -> c.reply.send(Got(version, body))
+      err(e) -> {
+        l.close()
+        link = none
+        c.reply.send(carry(e))
+      }
+    }
+  }
+
+  match link {
+    some(l) -> l.close()
+    none -> {}
+  }
+}
+
+type Opened {
+  link: Link
+  versions: Map[Int, Int]
+  serial: Int
+}
+
+// Connects, agrees on versions (ApiVersions) and logs in.
+private fn open(where_to: Address, s: Settings) -> Opened! {
+  let deadline = time.now_ms() + s.dial_ms
+  let link = dial(where_to, s) catch e {
+    return Unavailable("kafka: can't reach {where_to.text()}: {e.message}", {"retry": "yes"})
+  }
+
+  // ApiVersions v3; a broker that doesn't know it answers in v0 with
+  // UNSUPPORTED_VERSION and its list, as the protocol asks.
+  var versions: Map[Int, Int] = {}
+  var serial = 1
+  let asked = exchange(link, API_VERSIONS, 3, serial, s.id, api_versions_body(), left(deadline)) catch e {
+    link.close()
+    return e
+  }
+  var r = wire.reader(asked)
+  r.int16()
+  let code = r.n
+  if code == 35 {
+    versions = read_versions(r, false)
+  } else if code != 0 {
+    link.close()
+    failure(code, "ApiVersions at {where_to.text()}")?
+  } else {
+    versions = read_versions(r, true)
+  }
+  if versions.len() == 0 {
+    link.close()
+    return Failed("kafka: {where_to.text()} answered ApiVersions with nothing readable: is it a Kafka broker?")
+  }
+
+  match s.login {
+    NoLogin -> {}
+    _ -> {
+      serial = sign_in(link, s, versions, serial, deadline) catch e {
+        link.close()
+        return e
+      }
+    }
+  }
+  Opened(link, versions, serial)
+}
+
+private fn dial(where_to: Address, s: Settings) -> Link! {
+  if s.secure {
+    let settings = tls.Client(s.ca, s.cert, s.key, [])
+    return OverTls(tls.connect_using(where_to.host, where_to.port, settings, s.dial_ms)?)
+  }
+  OverTcp(net.connect_within(where_to.host, where_to.port, s.dial_ms)?)
+}
+
+private fn left(deadline: Int) -> Int {
+  let ms = deadline - time.now_ms()
+  if ms > 1 { ms } else { 1 }
+}
+
+private fn api_versions_body() -> Bytes {
+  var w = wire.writer()
+  w.compact_string("binx-kafka")
+  w.compact_string("0.1.0")
+  w.tags(true)
+  w.done()
+}
+
+// The newest version of each API the broker speaks.
+private fn read_versions(answer: wire.Reader, flexible: Bool) -> Map[Int, Int] {
+  var r = answer
+  var versions: Map[Int, Int] = {}
+  r.array(flexible)
+  let count = r.n
+  for _i in 0..count {
+    r.int16()
+    let api = r.n
+    r.int16()
+    r.int16()
+    versions[api] = r.n
+    r.tags(flexible)
+  }
+  if r.bad {
+    return {}
+  }
+  versions
+}
+
+private fn exchange_or_send(link: Link, api: Int, version: Int, serial: Int, client: String, body: Bytes, timeout_ms: Int, no_answer: Bool) -> Bytes! {
+  if not no_answer {
+    return exchange(link, api, version, serial, client, body, timeout_ms)
+  }
+  if not link.send(frame_request(api, version, serial, client, body)) {
+    return Unavailable("kafka: the connection closed", {"retry": "yes"})
+  }
+  "".to_bytes()
+}
+
+/*
+  One request and its answer: the header (v2 for flexible versions, v1
+  else), the body; then the answer's header is read past (its tagged
+  fields too, except for ApiVersions, whose answer header is always v0).
+*/
+private fn exchange(link: Link, api: Int, version: Int, serial: Int, client: String, body: Bytes, timeout_ms: Int) -> Bytes! {
+  let flexible = is_flexible(api, version)
+  if not link.send(frame_request(api, version, serial, client, body)) {
+    return Unavailable("kafka: the connection closed", {"retry": "yes"})
+  }
+
+  let frame = read_frame(link, timeout_ms)
+  var r = wire.reader(frame)
+  r.int32()
+  if r.n != serial {
+    return Failed("kafka: an answer to request {r.n} came for request {serial}")
+  }
+  if flexible and api != API_VERSIONS {
+    r.tags(true)
+  }
+  if r.bad {
+    return Failed("kafka: an answer too short to read")
+  }
+  frame.slice(r.at, frame.len())
+}
+
+// A request with its size and header in front.
+private fn frame_request(api: Int, version: Int, serial: Int, client: String, body: Bytes) -> Bytes {
+  var w = wire.writer()
+  w.int32(0)
+  w.int16(api)
+  w.int16(version)
+  w.int32(serial)
+  w.nullable_string(client)
+  w.tags(is_flexible(api, version))
+  w.raw(body)
+  var framed = w.out
+  let size = framed.len() - 4
+  framed[0] = (size >> 24) & 255
+  framed[1] = (size >> 16) & 255
+  framed[2] = (size >> 8) & 255
+  framed[3] = size & 255
+  Bytes.from_list(framed) ?? "".to_bytes()
+}
+
+/*
+  One whole answer: its 4-byte size, then that many bytes. Parts are
+  joined two by two, so a big answer in many reads costs n log n copies,
+  not n².
+*/
+private fn read_frame(link: Link, timeout_ms: Int) -> Bytes! {
+  let deadline = time.now_ms() + timeout_ms
+  var parts: List[Bytes] = []
+  var have = 0
+  var need = -1
+  var head = "".to_bytes()
+
+  while need < 0 or have < need + 4 {
+    let got = link.read_within(left(deadline)) catch _e {
+      return Unavailable("kafka: no answer within {timeout_ms} ms", {"retry": "yes", "timeout": "yes"})
+    }
+    let data = match got {
+      some(d) -> d
+      none -> return Unavailable("kafka: the broker closed the connection", {"retry": "yes"})
+    }
+    parts.push(data)
+    have += data.len()
+    if need < 0 {
+      head = head + data
+      if head.len() >= 4 {
+        need = head.uint32_be(0)
+        if need < 0 or need > 1_073_741_824 {
+          return Failed("kafka: an answer of {need} bytes: not a Kafka broker, or a damaged connection")
+        }
+      }
+    }
+  }
+
+  let whole = join(parts)
+  whole.slice(4, need + 4)
+}
+
+// Bytes joined two by two.
+fn join(parts: List[Bytes]) -> Bytes {
+  if parts.len() == 0 {
+    return "".to_bytes()
+  }
+  var level = parts
+  while level.len() > 1 {
+    var next: List[Bytes] = []
+    var i = 0
+    while i + 1 < level.len() {
+      next.push(level[i] + level[i + 1])
+      i += 2
+    }
+    if i < level.len() {
+      next.push(level[i])
+    }
+    level = next
+  }
+  level[0]
+}
+
+// ---------------------------------------------------------------- logging in: SASL
+
+/*
+  SaslHandshake (v1) names the mechanism, then SaslAuthenticate carries
+  its messages: one for PLAIN and OAUTHBEARER, two rounds for SCRAM
+  (RFC 5802), where the password never travels and the broker proves it
+  knows it too. Gives the next request number.
+*/
+private fn sign_in(link: Link, s: Settings, versions: Map[Int, Int], first: Int, deadline: Int) -> Int! {
+  var serial = first
+  let mechanism = mechanism_of(s.login)
+
+  var hello = wire.writer()
+  hello.string(mechanism)
+  serial += 1
+  let shook = exchange(link, SASL_HANDSHAKE, 1, serial, s.id, hello.done(), left(deadline))
+  var r = wire.reader(shook)
+  r.int16()
+  let code = r.n
+  if code != 0 {
+    var offered: List[String] = []
+    r.array(false)
+    let count = r.n
+    for _i in 0..count {
+      r.string()
+      offered.push(r.s)
+    }
+    return Unauthorized("kafka: the broker doesn't take {mechanism} (it offers {offered.join(", ")})", {"code": "{code}", "name": code_name(code)})
+  }
+
+  let top = versions[SASL_AUTHENTICATE] ?? 0
+  let version = if top > 2 { 2 } else { top }
+
+  match s.login {
+    Plain(user, password) -> {
+      serial += 1
+      authenticate(link, s, version, serial, "\0{user}\0{password}".to_bytes(), deadline)
+    }
+    OAuthBearer(token) -> {
+      serial += 1
+      authenticate(link, s, version, serial, "n,,".to_bytes() + soh() + "auth=Bearer {token}".to_bytes() + soh() + soh(), deadline)
+    }
+    Scram(user, password, bits) -> {
+      let nonce = base64.encode(crypto.random_bytes(24))
+      let bare = "n={scram_name(user)},r={nonce}"
+      serial += 1
+      let server_first = (authenticate(link, s, version, serial, "n,,{bare}".to_bytes(), deadline)).to_string() ?? ""
+
+      let theirs = scram_value(server_first, "r")
+      let salt = base64.decode(scram_value(server_first, "s")) ?? "".to_bytes()
+      let rounds = scram_value(server_first, "i").to_int() ?? 0
+      if not theirs.starts_with(nonce) or theirs.len() <= nonce.len() or rounds < 1 or salt.len() == 0 {
+        return Unauthorized("kafka: the broker's SCRAM answer isn't valid")
+      }
+
+      let salted = if bits == 256 {
+        crypto.pbkdf2_sha256(password.to_bytes(), salt, rounds, 32)
+      } else {
+        pbkdf2_sha512(password.to_bytes(), salt, rounds)
+      }
+      let client_key = scram_hmac(bits, salted, "Client Key".to_bytes())
+      let stored = if bits == 256 { crypto.sha256(client_key) } else { crypto.sha512(client_key) }
+      let without_proof = "c=biws,r={theirs}"
+      let auth = "{bare},{server_first},{without_proof}"
+      let signature = scram_hmac(bits, stored, auth.to_bytes())
+      let proof = base64.encode(xor(client_key, signature))
+
+      serial += 1
+      let server_final = (authenticate(link, s, version, serial, "{without_proof},p={proof}".to_bytes(), deadline)).to_string() ?? ""
+      let server_key = scram_hmac(bits, salted, "Server Key".to_bytes())
+      let expected = scram_hmac(bits, server_key, auth.to_bytes())
+      let shown = base64.decode(scram_value(server_final, "v")) ?? "".to_bytes()
+      if not crypto.equal(shown, expected) {
+        return Unauthorized("kafka: the broker couldn't prove it knows the password: it may not be the real broker")
+      }
+    }
+    NoLogin -> {}
+  }
+  serial
+}
+
+// OAUTHBEARER separates its parts with byte 1.
+private fn soh() -> Bytes {
+  Bytes.from_list([1]) ?? "".to_bytes()
+}
+
+private fn mechanism_of(login: Sasl) -> String {
+  match login {
+    Plain(_, _) -> "PLAIN"
+    OAuthBearer(_) -> "OAUTHBEARER"
+    Scram(_, _, bits) -> "SCRAM-SHA-{bits}"
+    NoLogin -> ""
+  }
+}
+
+// One SaslAuthenticate round: what the broker sends back.
+private fn authenticate(link: Link, s: Settings, version: Int, serial: Int, message: Bytes, deadline: Int) -> Bytes! {
+  let flexible = version >= 2
+  var w = wire.writer()
+  if flexible {
+    w.compact_bytes(message)
+  } else {
+    w.bytes32(message)
+  }
+  w.tags(flexible)
+  let answer = exchange(link, SASL_AUTHENTICATE, version, serial, s.id, w.done(), left(deadline))
+  var r = wire.reader(answer)
+  r.int16()
+  let code = r.n
+  r.str(flexible)
+  let why = r.s
+  if code != 0 {
+    return Unauthorized("kafka: login refused: {if why != "" { why } else { code_name(code) }}", {"code": "{code}", "name": code_name(code)})
+  }
+  r.bytes(flexible)
+  r.data
+}
+
+// SCRAM's user name: = and , are written =3D and =2C.
+private fn scram_name(user: String) -> String {
+  user.replace("=", "=3D").replace(",", "=2C")
+}
+
+// The value of `key` in "r=abc,s=xyz,i=4096".
+private fn scram_value(message: String, key: String) -> String {
+  for part in message.split(",") {
+    if part.starts_with("{key}=") {
+      return part.slice(key.len() + 1, part.len())
+    }
+  }
+  ""
+}
+
+private fn scram_hmac(bits: Int, key: Bytes, data: Bytes) -> Bytes {
+  if bits == 256 {
+    return crypto.hmac_sha256(key, data)
+  }
+  crypto.hmac_sha512(key, data)
+}
+
+// PBKDF2 with HMAC-SHA-512, one 64-byte block (RFC 8018).
+fn pbkdf2_sha512(password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
+  var u = crypto.hmac_sha512(password, salt + (Bytes.from_list([0, 0, 0, 1]) ?? "".to_bytes()))
+  var out: List[Int] = []
+  for i in 0..u.len() {
+    out.push(u.byte(i))
+  }
+  for _r in 1..rounds {
+    u = crypto.hmac_sha512(password, u)
+    for i in 0..u.len() {
+      out[i] = out[i] ^ u.byte(i)
+    }
+  }
+  Bytes.from_list(out) ?? "".to_bytes()
+}
+
+private fn xor(a: Bytes, b: Bytes) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..a.len() {
+    out.push(a.byte(i) ^ b.byte(i))
+  }
+  Bytes.from_list(out) ?? "".to_bytes()
+}
+
+// ================================================================ the client process
+
+/*
+  A client: its settings, and the channel to its process. Copy it to as
+  many processes as needed; `close` ends it for all of them.
+*/
+type Client {
+  settings: Settings
+  box: Channel[Ask]
+  out: Channel[Push]
+
+  /*
+    One request to a broker (node -1: any), with retries for failures
+    that pass, waiting longer each time. The lowest-level call: the
+    functions below are built on it.
+  */
+  fn call(self, node: Int, lane: Int, api: Int, min: Int, max: Int, build: fn(Int) -> Bytes) -> Got! {
+    self.call_within(node, lane, api, min, max, build, self.settings.request_ms)
+  }
+
+  fn call_within(self, node: Int, lane: Int, api: Int, min: Int, max: Int, build: fn(Int) -> Bytes, timeout_ms: Int) -> Got! {
+    var wait = self.settings.backoff_ms
+    var tries = 0
+    while true {
+      match self.call_once(Request(node, lane, api, min, max, build, timeout_ms, false)) {
+        ok(g) -> return g
+        err(e) -> {
+          if (e.fields["retry"] ?? "") != "yes" or tries >= self.settings.retries {
+            return e
+          }
+        }
+      }
+      tries += 1
+      time.sleep(wait)
+      wait = if wait * 2 < self.settings.max_backoff_ms { wait * 2 } else { self.settings.max_backoff_ms }
+    }
+  }
+
+  // One request, without retries.
+  fn call_once(self, q: Request) -> Got! {
+    let node = q.node
+    let timeout_ms = q.timeout_ms
+    let routed: Channel[Channel[Call]?] = channel()
+    self.box.send(Route(node, q.lane, routed))
+    let conn = routed.receive() ?? none
+    let calls = match conn {
+      some(c) -> c
+      none -> {
+        if node >= 0 {
+          // A broker this client doesn't know (yet): metadata may be old.
+          self.box.send(Forget)
+          return Unavailable("kafka: broker {node} isn't known", {"retry": "yes"})
+        }
+        return Unavailable("kafka: the client is closed")
+      }
+    }
+    let reply: Channel[Got!] = channel()
+    calls.send(Call(q.api, q.min, q.max, q.build, timeout_ms, reply, q.no_answer))
+    match reply.receive_within(timeout_ms + 1_000) {
+      some(got) -> got
+      none -> Unavailable("kafka: no answer from broker {node} within {timeout_ms} ms", {"retry": "yes", "timeout": "yes"})
+    }
+  }
+
+  // The cluster as last learnt: brokers, topics, partitions, leaders.
+  // Asks the brokers when it's older than `metadata_max_age`, or when
+  // `fresh` says so.
+  fn metadata(self, topics: List[String], fresh: Bool) -> Metadata! {
+    if not fresh {
+      let known: Channel[Metadata?] = channel()
+      self.box.send(Known(known))
+      match known.receive() ?? none {
+        some(m) -> {
+          if time.now_ms() - m.at_ms < self.settings.metadata_ms and has_topics(m, topics) {
+            return m
+          }
+        }
+        none -> {}
+      }
+    }
+    let auto = self.settings.auto_create
+    let got = self.call(-1, GENERAL, METADATA, 9, 12, fn(v: Int) => metadata_body(topics, auto, v))
+    let m = read_metadata(got)?
+    self.box.send(Learn(m))
+    m
+  }
+
+  /*
+    Writes a record and waits until the brokers have it (as `acks`
+    asks): where it went, or why it couldn't be written. Records
+    produced at the same time by several processes share batches.
+  */
+  fn produce(self, r: Record) -> Produced! {
+    let reply: Channel[Produced!] = channel(1)
+    self.out.send(Add(r, reply))
+    match reply.receive() {
+      some(p) -> p
+      none -> Unavailable("kafka: the client closed before the record was written")
+    }
+  }
+
+  /*
+    Writes records together and waits for all of them: one result each,
+    in order. Much faster than one `produce` after another, as they
+    travel in the same batches.
+  */
+  fn produce_all(self, records: List[Record]) -> List[Produced!] {
+    var replies: List[Channel[Produced!]] = []
+    for r in records {
+      let reply: Channel[Produced!] = channel(1)
+      self.out.send(Add(r, reply))
+      replies.push(reply)
+    }
+    var out: List[Produced!] = []
+    for reply in replies {
+      match reply.receive() {
+        some(p) -> out.push(p)
+        none -> {
+          let closed: Produced! = Unavailable("kafka: the client closed before the record was written")
+          out.push(closed)
+        }
+      }
+    }
+    out
+  }
+
+  /*
+    Writes a record without waiting: its result comes on `results` (a
+    channel the caller reads, with room for as many as it sends), so a
+    program can go on and check later. `flush` waits for all of them.
+  */
+  fn send(self, r: Record, results: Channel[Produced!]) {
+    self.out.send(Add(r, results))
+  }
+
+  // Waits until every record given so far has been written or failed.
+  fn flush(self) {
+    let done: Channel[Bool] = channel(1)
+    self.out.send(Flush(done))
+    done.receive()
+  }
+
+  // Ends the client: records still waiting are written first, then its
+  // connections close. Calls after this fail.
+  fn close(self) {
+    self.flush()
+    self.out.send(Stop)
+    self.box.send(Shut)
+  }
+}
+
+/*
+  One request: to which broker (-1: any) and lane, which API and
+  versions, how to write its body, how long to wait, and whether an
+  answer comes at all (Produce with acks 0 has none).
+*/
+type Request {
+  node: Int
+  lane: Int
+  api: Int
+  min: Int
+  max: Int
+  build: fn(Int) -> Bytes
+  timeout_ms: Int
+  no_answer: Bool
+}
+
+// What the client process is asked.
+enum Ask {
+  Route(node: Int, lane: Int, reply: Channel[Channel[Call]?])
+  Learn(m: Metadata)
+  Known(reply: Channel[Metadata?])
+  Forget
+  Shut
+}
+
+/*
+  Starts a client. It connects to the first seed broker it can reach and
+  learns the cluster from it, so a wrong address or password shows here,
+  not at the first record.
+*/
+fn connect(s: Settings) -> Client! {
+  if s.seeds.len() == 0 {
+    return Invalid("kafka: no brokers to start from: kafka.brokers([\"host:9092\"])")
+  }
+  var seeds: List[Address] = []
+  for text in s.seeds {
+    seeds.push(parse_address(text)?)
+  }
+  if not is_codec(s.compression) {
+    return Invalid("kafka: compression is none, gzip, snappy, lz4 or zstd, not {s.compression}")
+  }
+  if s.partitioner != "sticky" and s.partitioner != "round-robin" and s.partitioner != "hash" {
+    return Invalid("kafka: the partitioner is sticky, round-robin or hash, not {s.partitioner}")
+  }
+  if s.idempotent and s.acks != -1 {
+    return Invalid("kafka: idempotent writes need acks from all replicas (required_acks(-1)); turn idempotence off for acks {s.acks}")
+  }
+  let box: Channel[Ask] = channel()
+  spawn brain(seeds, s, box)
+  let out: Channel[Push] = channel(s.max_buffered)
+  let c = Client(s, box, out)
+  c.metadata([], true) catch e {
+    c.close()
+    return e
+  }
+  spawn producer(c)
+  c
+}
+
+/*
+  The client process: the brokers' addresses, and a connection process
+  per broker and lane, made on the first call that needs it.
+*/
+private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
+  var known: Map[Int, Address] = {}
+  var lanes: Map[String, Channel[Call]] = {}
+  var latest: Metadata? = none
+  var turn = 0
+
+  for ask in box {
+    match ask {
+      Route(node, lane, reply) -> {
+        var target = node
+        var where_to = Address("", 0)
+        if node < 0 {
+          // Any broker: one after the other, the known ones first, so a
+          // broker that's down is passed over at the next try.
+          let nodes = known.keys()
+          if nodes.len() > 0 {
+            target = nodes[turn % nodes.len()]
+            where_to = known[target] ?? where_to
+          } else {
+            target = -1 - (turn % seeds.len())
+            where_to = seeds[turn % seeds.len()]
+          }
+          turn += 1
+        } else {
+          match known[node] {
+            some(a) -> where_to = a
+            none -> {
+              reply.send(none)
+              continue
+            }
+          }
+        }
+        let name = "{target}/{lane}/{where_to.text()}"
+        match lanes[name] {
+          some(c) -> reply.send(c)
+          none -> {
+            let calls: Channel[Call] = channel()
+            spawn connection(where_to, s, calls)
+            lanes[name] = calls
+            reply.send(calls)
+          }
+        }
+      }
+      Learn(m) -> {
+        var fresh: Map[Int, Address] = {}
+        for b in m.brokers {
+          fresh[b.node] = Address(b.host, b.port)
+        }
+        known = fresh
+        latest = m
+      }
+      Known(reply) -> reply.send(latest)
+      Forget -> latest = none
+      Shut -> {
+        for c in lanes.values() {
+          c.close()
+        }
+        box.close()
+      }
+    }
+  }
+}
+
+// ================================================================ metadata
+
+type Broker {
+  node: Int
+  host: String
+  port: Int
+  rack: String
+}
+
+type Partition {
+  index: Int
+  leader: Int
+  epoch: Int
+  replicas: List[Int]
+  in_sync: List[Int]
+  offline: List[Int]
+  error: Int
+}
+
+type Topic {
+  name: String
+  id: String
+  internal: Bool
+  partitions: List[Partition]
+  error: Int
+}
+
+type Metadata {
+  brokers: List[Broker]
+  cluster: String
+  controller: Int
+  topics: List[Topic]
+  at_ms: Int
+
+  // A topic by name.
+  fn topic(self, name: String) -> Topic? {
+    for t in self.topics {
+      if t.name == name {
+        return t
+      }
+    }
+    none
+  }
+}
+
+private fn has_topics(m: Metadata, names: List[String]) -> Bool {
+  for n in names {
+    match m.topic(n) {
+      some(t) -> {
+        if t.error != 0 or t.partitions.len() == 0 {
+          return false
+        }
+      }
+      none -> return false
+    }
+  }
+  true
+}
+
+// Metadata v9-v12: the topics asked for ([] for all of them).
+private fn metadata_body(topics: List[String], auto: Bool, version: Int) -> Bytes {
+  var w = wire.writer()
+  if topics.len() == 0 {
+    w.uvarint(0)
+  } else {
+    w.array_len(topics.len(), true)
+    for t in topics {
+      if version >= 10 {
+        w.raw(zero_uuid())
+      }
+      w.compact_string(t)
+      w.tags(true)
+    }
+  }
+  w.bool(auto)
+  if version <= 10 {
+    w.bool(false)
+  }
+  w.bool(false)
+  w.tags(true)
+  w.done()
+}
+
+fn zero_uuid() -> Bytes {
+  Bytes.from_list([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ?? "".to_bytes()
+}
+
+private fn read_metadata(g: Got) -> Metadata! {
+  let v = g.version
+  var r = wire.reader(g.body)
+  r.int32()
+  var brokers: List[Broker] = []
+  r.array(true)
+  let nb = r.n
+  for _i in 0..nb {
+    r.int32()
+    let node = r.n
+    r.compact_string()
+    let host = r.s
+    r.int32()
+    let port = r.n
+    r.compact_string()
+    brokers.push(Broker(node, host, port, r.s))
+    r.tags(true)
+  }
+  r.compact_string()
+  let cluster = r.s
+  r.int32()
+  let controller = r.n
+
+  var topics: List[Topic] = []
+  r.array(true)
+  let nt = r.n
+  for _i in 0..nt {
+    r.int16()
+    let error = r.n
+    r.compact_string()
+    let name = r.s
+    var id = ""
+    if v >= 10 {
+      r.raw(16)
+      id = r.data.hex()
+    }
+    r.bool()
+    let internal = r.n == 1
+    var parts: List[Partition] = []
+    r.array(true)
+    let np = r.n
+    for _j in 0..np {
+      r.int16()
+      let perror = r.n
+      r.int32()
+      let index = r.n
+      r.int32()
+      let leader = r.n
+      r.int32()
+      let epoch = r.n
+      r.int32s(true)
+      let replicas = r.ints
+      r.int32s(true)
+      let in_sync = r.ints
+      r.int32s(true)
+      parts.push(Partition(index, leader, epoch, replicas, in_sync, r.ints, perror))
+      r.tags(true)
+    }
+    r.int32()
+    r.tags(true)
+    topics.push(Topic(name, id, internal, sorted_partitions(parts), error))
+  }
+  if v <= 10 {
+    r.int32()
+  }
+  r.tags(true)
+  if r.bad {
+    return Failed("kafka: a Metadata answer that can't be read")
+  }
+  Metadata(brokers, cluster, controller, topics, time.now_ms())
+}
+
+// Partitions by index (brokers may list them in any order).
+private fn sorted_partitions(parts: List[Partition]) -> List[Partition] {
+  var out: List[Partition] = []
+  var i = 0
+  while out.len() < parts.len() {
+    for p in parts {
+      if p.index == i {
+        out.push(p)
+      }
+    }
+    i += 1
+    if i > parts.len() * 4 + 16 {
+      return parts
+    }
+  }
+  out
+}
+
+// ================================================================ admin: topics, offsets, groups
+
+/*
+  A topic to create: its partitions, replicas (-1 for the brokers'
+  default) and settings ("retention.ms": "604800000").
+*/
+type NewTopic {
+  name: String
+  partitions: Int = -1
+  replicas: Int = -1
+  configs: Map[String, String] = {}
+
+  fn with_config(self, name: String, value: String) -> NewTopic {
+    var t = self
+    t.configs[name] = value
+    t
+  }
+}
+
+fn topic(name: String, partitions: Int, replicas: Int) -> NewTopic {
+  NewTopic(name: name, partitions: partitions, replicas: replicas)
+}
+
+// What happened to one topic of a request about several.
+type TopicResult {
+  name: String
+  error: Int
+  message: String
+  id: String = ""
+  partitions: Int = -1
+  replicas: Int = -1
+
+  fn ok(self) -> Bool {
+    self.error == 0
+  }
+
+  // Its failure, of the kind that fits (TOPIC_ALREADY_EXISTS is Conflict).
+  fn check(self) -> ! {
+    if self.error != 0 {
+      let why = if self.message != "" { "{self.name}: {self.message}" } else { self.name }
+      failure(self.error, why)?
+    }
+  }
+}
+
+// An offset of a partition (ListOffsets), with its leader epoch.
+type ListedOffset {
+  topic: String
+  partition: Int
+  offset: Int
+  timestamp: Int
+  epoch: Int
+  error: Int
+}
+
+// A setting of a topic or broker, as DescribeConfigs gives it.
+type Config {
+  name: String
+  value: String?
+  read_only: Bool
+  is_default: Bool
+  sensitive: Bool
+  source: Int
+}
+
+// A group, as ListGroups gives it.
+type GroupListing {
+  group: String
+  protocol_type: String
+  state: String
+  coordinator: Int
+}
+
+// A member of a group, as DescribeGroups gives it.
+type GroupMember {
+  member: String
+  instance: String
+  client_id: String
+  host: String
+  assigned: List[TopicPartitions]
+}
+
+type GroupDescription {
+  group: String
+  state: String
+  protocol_type: String
+  protocol: String
+  members: List[GroupMember]
+  error: Int
+}
+
+// Some partitions of one topic.
+type TopicPartitions {
+  topic: String
+  partitions: List[Int]
+}
+
+// A group's committed offset of a partition, and how far behind the end
+// it is.
+type GroupOffset {
+  topic: String
+  partition: Int
+  committed: Int
+  end: Int
+  lag: Int
+  metadata: String
+}
+
+/*
+  Creates topics; each gets its own result (one failing doesn't stop the
+  others). Topics are created by the controller: a request reaching
+  another broker is sent again to the new one.
+*/
+fn create_topics(c: Client, topics: List[NewTopic], timeout_ms: Int, validate_only: Bool) -> List[TopicResult]! {
+  let m = c.metadata([], false)?
+  let got = c.call(m.controller, GENERAL, CREATE_TOPICS, 5, 7, fn(v: Int) => create_topics_body(topics, timeout_ms, validate_only))
+  var r = wire.reader(got.body)
+  r.int32()
+  var out: List[TopicResult] = []
+  r.array(true)
+  let n = r.n
+  for _i in 0..n {
+    r.compact_string()
+    let name = r.s
+    var id = ""
+    if got.version >= 7 {
+      r.raw(16)
+      id = r.data.hex()
+    }
+    r.int16()
+    let error = r.n
+    r.compact_string()
+    let message = r.s
+    r.int32()
+    let partitions = r.n
+    r.int16()
+    let replicas = r.n
+    r.array(true)
+    let configs = r.n
+    for _j in 0..configs {
+      r.compact_string()
+      r.compact_string()
+      r.int8()
+      r.int8()
+      r.int8()
+      r.tags(true)
+    }
+    r.tags(true)
+    out.push(TopicResult(name: name, error: error, message: message, id: id, partitions: partitions, replicas: replicas))
+  }
+  check_read(r, "CreateTopics")?
+  c.box.send(Forget)
+  out
+}
+
+private fn create_topics_body(topics: List[NewTopic], timeout_ms: Int, validate_only: Bool) -> Bytes {
+  var w = wire.writer()
+  w.array_len(topics.len(), true)
+  for t in topics {
+    w.compact_string(t.name)
+    w.int32(t.partitions)
+    w.int16(t.replicas)
+    w.array_len(0, true)
+    w.array_len(t.configs.len(), true)
+    for k in t.configs.keys() {
+      w.compact_string(k)
+      w.compact_nullable_string(t.configs[k])
+      w.tags(true)
+    }
+    w.tags(true)
+  }
+  w.int32(timeout_ms)
+  w.bool(validate_only)
+  w.tags(true)
+  w.done()
+}
+
+// Creates one topic, failing as its result says (Conflict when it exists).
+fn create_topic(c: Client, t: NewTopic) -> ! {
+  let results = create_topics(c, [t], c.settings.request_ms, false)?
+  for r in results {
+    r.check()?
+  }
+}
+
+// Deletes topics, each with its own result.
+fn delete_topics(c: Client, names: List[String], timeout_ms: Int) -> List[TopicResult]! {
+  let m = c.metadata([], false)?
+  let got = c.call(m.controller, GENERAL, DELETE_TOPICS, 4, 5, fn(v: Int) => delete_topics_body(names, timeout_ms))
+  var r = wire.reader(got.body)
+  r.int32()
+  var out: List[TopicResult] = []
+  r.array(true)
+  let n = r.n
+  for _i in 0..n {
+    r.compact_string()
+    let name = r.s
+    r.int16()
+    let error = r.n
+    var message = ""
+    if got.version >= 5 {
+      r.compact_string()
+      message = r.s
+    }
+    r.tags(true)
+    out.push(TopicResult(name: name, error: error, message: message))
+  }
+  check_read(r, "DeleteTopics")?
+  c.box.send(Forget)
+  out
+}
+
+private fn delete_topics_body(names: List[String], timeout_ms: Int) -> Bytes {
+  var w = wire.writer()
+  w.array_len(names.len(), true)
+  for n in names {
+    w.compact_string(n)
+  }
+  w.int32(timeout_ms)
+  w.tags(true)
+  w.done()
+}
+
+// The topics, internal ones left out unless asked.
+fn list_topics(c: Client, internal: Bool) -> List[Topic]! {
+  let m = c.metadata([], true)?
+  var out: List[Topic] = []
+  for t in m.topics {
+    if internal or not t.internal {
+      out.push(t)
+    }
+  }
+  out
+}
+
+// More partitions for a topic: `count` is the new total.
+fn create_partitions(c: Client, name: String, count: Int) -> ! {
+  let m = c.metadata([], false)?
+  let got = c.call(m.controller, GENERAL, CREATE_PARTITIONS, 2, 3, fn(v: Int) => create_partitions_body(name, count, c.settings.request_ms))
+  var r = wire.reader(got.body)
+  r.int32()
+  r.array(true)
+  let n = r.n
+  for _i in 0..n {
+    r.compact_string()
+    let topic_name = r.s
+    r.int16()
+    let error = r.n
+    r.compact_string()
+    let message = r.s
+    r.tags(true)
+    TopicResult(name: topic_name, error: error, message: message).check()?
+  }
+  check_read(r, "CreatePartitions")?
+  c.box.send(Forget)
+}
+
+private fn create_partitions_body(name: String, count: Int, timeout_ms: Int) -> Bytes {
+  var w = wire.writer()
+  w.array_len(1, true)
+  w.compact_string(name)
+  w.int32(count)
+  w.uvarint(0)
+  w.tags(true)
+  w.int32(timeout_ms)
+  w.bool(false)
+  w.tags(true)
+  w.done()
+}
+
+/*
+  A topic's settings (DescribeConfigs), all of them or the ones named.
+  `broker_configs` asks the same of a broker (its id as the name).
+*/
+fn topic_configs(c: Client, name: String, keys: List[String]) -> List[Config]! {
+  describe_configs(c, 2, name, keys)
+}
+
+fn broker_configs(c: Client, node: Int, keys: List[String]) -> List[Config]! {
+  describe_configs(c, 4, "{node}", keys)
+}
+
+private fn describe_configs(c: Client, kind: Int, name: String, keys: List[String]) -> List[Config]! {
+  let node = if kind == 4 { name.to_int() ?? -1 } else { -1 }
+  let got = c.call(node, GENERAL, DESCRIBE_CONFIGS, 4, 4, fn(v: Int) => describe_configs_body(kind, name, keys))
+  var r = wire.reader(got.body)
+  r.int32()
+  var out: List[Config] = []
+  r.array(true)
+  let n = r.n
+  for _i in 0..n {
+    r.int16()
+    let error = r.n
+    r.compact_string()
+    let message = r.s
+    r.int8()
+    r.compact_string()
+    if error != 0 {
+      failure(error, "configs of {name}{if message != "" { ": " + message } else { "" }}")?
+    }
+    r.array(true)
+    let count = r.n
+    for _j in 0..count {
+      r.compact_string()
+      let key = r.s
+      r.compact_string()
+      let value = r.o
+      r.bool()
+      let read_only = r.n == 1
+      r.int8()
+      let source = r.n
+      r.bool()
+      let sensitive = r.n == 1
+      r.array(true)
+      let synonyms = r.n
+      for _k in 0..synonyms {
+        r.compact_string()
+        r.compact_string()
+        r.int8()
+        r.tags(true)
+      }
+      r.int8()
+      r.compact_string()
+      r.tags(true)
+      out.push(Config(key, value, read_only, source == 5, sensitive, source))
+    }
+    r.tags(true)
+  }
+  check_read(r, "DescribeConfigs")?
+  out
+}
+
+private fn describe_configs_body(kind: Int, name: String, keys: List[String]) -> Bytes {
+  var w = wire.writer()
+  w.array_len(1, true)
+  w.int8(kind)
+  w.compact_string(name)
+  if keys.len() == 0 {
+    w.uvarint(0)
+  } else {
+    w.array_len(keys.len(), true)
+    for k in keys {
+      w.compact_string(k)
+    }
+  }
+  w.tags(true)
+  w.bool(false)
+  w.bool(false)
+  w.tags(true)
+  w.done()
+}
+
+/*
+  Changes a topic's settings (IncrementalAlterConfigs): `set` gives new
+  values, `remove` puts settings back to their defaults; the others stay.
+*/
+fn alter_topic_configs(c: Client, name: String, set: Map[String, String], remove: List[String]) -> ! {
+  let got = c.call(-1, GENERAL, INCREMENTAL_ALTER_CONFIGS, 1, 1, fn(v: Int) => alter_configs_body(name, set, remove))
+  var r = wire.reader(got.body)
+  r.int32()
+  r.array(true)
+  let n = r.n
+  for _i in 0..n {
+    r.int16()
+    let error = r.n
+    r.compact_string()
+    let message = r.s
+    r.int8()
+    r.compact_string()
+    r.tags(true)
+    if error != 0 {
+      failure(error, "settings of {name}{if message != "" { ": " + message } else { "" }}")?
+    }
+  }
+  check_read(r, "IncrementalAlterConfigs")?
+}
+
+private fn alter_configs_body(name: String, set: Map[String, String], remove: List[String]) -> Bytes {
+  var w = wire.writer()
+  w.array_len(1, true)
+  w.int8(2)
+  w.compact_string(name)
+  w.array_len(set.len() + remove.len(), true)
+  for k in set.keys() {
+    w.compact_string(k)
+    w.int8(0)
+    w.compact_nullable_string(set[k])
+    w.tags(true)
+  }
+  for k in remove {
+    w.compact_string(k)
+    w.int8(1)
+    w.uvarint(0)
+    w.tags(true)
+  }
+  w.tags(true)
+  w.bool(false)
+  w.tags(true)
+  w.done()
+}
+
+// The offset of the first record still kept in each partition.
+fn start_offsets(c: Client, topics: List[String]) -> List[ListedOffset]! {
+  list_offsets(c, topics, -2)
+}
+
+// The offset the next record will get in each partition.
+fn end_offsets(c: Client, topics: List[String]) -> List[ListedOffset]! {
+  list_offsets(c, topics, -1)
+}
+
+// The first offset at or after a time (Unix ms) in each partition; -1
+// when every record is older.
+fn offsets_after(c: Client, topics: List[String], unix_ms: Int) -> List[ListedOffset]! {
+  list_offsets(c, topics, unix_ms)
+}
+
+// ListOffsets, sent to each partition's leader; partitions that are
+// moving or just made are asked again, with fresh metadata.
+private fn list_offsets(c: Client, topics: List[String], at: Int) -> List[ListedOffset]! {
+  var wait = c.settings.backoff_ms
+  var tries = 0
+  while true {
+    match list_offsets_once(c, topics, at, tries > 0) {
+      ok(out) -> return out
+      err(e) -> {
+        if (e.fields["retry"] ?? "") != "yes" or tries >= c.settings.retries {
+          return e
+        }
+      }
+    }
+    tries += 1
+    time.sleep(wait)
+    wait = if wait * 2 < c.settings.max_backoff_ms { wait * 2 } else { c.settings.max_backoff_ms }
+  }
+}
+
+private fn list_offsets_once(c: Client, topics: List[String], at: Int, fresh: Bool) -> List[ListedOffset]! {
+  let m = c.metadata(topics, fresh)?
+  var by_leader: Map[Int, List[TopicPartitions]] = {}
+  for name in topics {
+    let t = m.topic(name) ?? Topic(name, "", false, [], 3)
+    if t.error != 0 {
+      failure(t.error, "topic {name}")?
+    }
+    for p in t.partitions {
+      var list = by_leader[p.leader] ?? []
+      list = add_partition(list, name, p.index)
+      by_leader[p.leader] = list
+    }
+  }
+
+  var out: List[ListedOffset] = []
+  let committed = c.settings.read_committed
+  for leader in by_leader.keys() {
+    let wanted = by_leader[leader] ?? []
+    let got = c.call(leader, GENERAL, LIST_OFFSETS, 6, 7, fn(v: Int) => list_offsets_body(wanted, at, committed))
+    var r = wire.reader(got.body)
+    r.int32()
+    r.array(true)
+    let nt = r.n
+    for _i in 0..nt {
+      r.compact_string()
+      let name = r.s
+      r.array(true)
+      let np = r.n
+      for _j in 0..np {
+        r.int32()
+        let index = r.n
+        r.int16()
+        let error = r.n
+        r.int64()
+        let timestamp = r.n
+        r.int64()
+        let offset = r.n
+        r.int32()
+        let epoch = r.n
+        r.tags(true)
+        out.push(ListedOffset(name, index, offset, timestamp, epoch, error))
+      }
+      r.tags(true)
+    }
+    check_read(r, "ListOffsets")?
+  }
+  for o in out {
+    if o.error != 0 {
+      failure(o.error, "offsets of {o.topic} partition {o.partition}")?
+    }
+  }
+  out
+}
+
+private fn list_offsets_body(wanted: List[TopicPartitions], at: Int, committed: Bool) -> Bytes {
+  var w = wire.writer()
+  w.int32(-1)
+  w.int8(if committed { 1 } else { 0 })
+  w.array_len(wanted.len(), true)
+  for t in wanted {
+    w.compact_string(t.topic)
+    w.array_len(t.partitions.len(), true)
+    for p in t.partitions {
+      w.int32(p)
+      w.int32(-1)
+      w.int64(at)
+      w.tags(true)
+    }
+    w.tags(true)
+  }
+  w.tags(true)
+  w.done()
+}
+
+// `list` with partition `p` of `name` added.
+fn add_partition(list: List[TopicPartitions], name: String, p: Int) -> List[TopicPartitions] {
+  var out: List[TopicPartitions] = []
+  var found = false
+  for t in list {
+    if t.topic == name {
+      var parts = t.partitions
+      parts.push(p)
+      out.push(TopicPartitions(name, parts))
+      found = true
+    } else {
+      out.push(t)
+    }
+  }
+  if not found {
+    out.push(TopicPartitions(name, [p]))
+  }
+  out
+}
+
+/*
+  Deletes records: every record before `offset` in each partition given
+  (Kafka keeps the rest). `before` maps a partition to an offset.
+*/
+fn delete_records(c: Client, topic_name: String, before: Map[Int, Int]) -> ! {
+  let m = c.metadata([topic_name], false)?
+  let t = m.topic(topic_name) ?? Topic(topic_name, "", false, [], 3)
+  if t.error != 0 {
+    failure(t.error, "topic {topic_name}")?
+  }
+  for p in t.partitions {
+    match before[p.index] {
+      some(offset) -> {
+        let index = p.index
+        let timeout = c.settings.request_ms
+        let got = c.call(p.leader, GENERAL, DELETE_RECORDS, 2, 2, fn(v: Int) => delete_records_body(topic_name, index, offset, timeout))
+        var r = wire.reader(got.body)
+        r.int32()
+        r.array(true)
+        r.compact_string()
+        r.array(true)
+        r.int32()
+        r.int64()
+        r.int16()
+        let error = r.n
+        check_read(r, "DeleteRecords")?
+        if error != 0 {
+          failure(error, "deleting records of {topic_name} partition {index}")?
+        }
+      }
+      none -> {}
+    }
+  }
+}
+
+private fn delete_records_body(name: String, partition: Int, offset: Int, timeout_ms: Int) -> Bytes {
+  var w = wire.writer()
+  w.array_len(1, true)
+  w.compact_string(name)
+  w.array_len(1, true)
+  w.int32(partition)
+  w.int64(offset)
+  w.tags(true)
+  w.tags(true)
+  w.int32(timeout_ms)
+  w.tags(true)
+  w.done()
+}
+
+// Fails when a reader ran short: the answer wasn't what the version says.
+fn check_read(r: wire.Reader, what: String) -> ! {
+  if r.bad {
+    return Failed("kafka: a {what} answer that can't be read")
+  }
+}
+
+// ================================================================ records and headers
+
+type Header {
+  key: String
+  value: Bytes?
+}
+
+/*
+  A record: where it goes (or came from), its key, value and headers.
+  `partition` -1 lets the producer choose; `timestamp` 0 is when it's
+  produced. Reading fills `offset`, `partition`, `timestamp` and `epoch`.
+*/
+type Record {
+  topic: String
+  key: Bytes?
+  value: Bytes?
+  headers: List[Header] = []
+  partition: Int = -1
+  timestamp: Int = 0
+  offset: Int = -1
+  epoch: Int = -1
+
+  // The value as text ("" when it's null or not UTF-8).
+  fn text(self) -> String {
+    match self.value {
+      some(v) -> v.to_string() ?? ""
+      none -> ""
+    }
+  }
+
+  // The key as text ("" when it's null or not UTF-8).
+  fn key_text(self) -> String {
+    match self.key {
+      some(k) -> k.to_string() ?? ""
+      none -> ""
+    }
+  }
+
+  // The value of a header (the first with that name).
+  fn header(self, name: String) -> Bytes? {
+    for h in self.headers {
+      if h.key == name {
+        return h.value
+      }
+    }
+    none
+  }
+
+  fn with_header(self, name: String, value: String) -> Record {
+    var r = self
+    r.headers.push(Header(name, value.to_bytes()))
+    r
+  }
+
+  fn with_header_bytes(self, name: String, value: Bytes?) -> Record {
+    var r = self
+    r.headers.push(Header(name, value))
+    r
+  }
+
+  fn to_partition(self, p: Int) -> Record {
+    var r = self
+    r.partition = p
+    r
+  }
+
+  fn at(self, unix_ms: Int) -> Record {
+    var r = self
+    r.timestamp = unix_ms
+    r
+  }
+}
+
+// ================================================================ writing a batch
+
+/*
+  What a batch's header says about who wrote it: the producer's id and
+  epoch, and the sequence of its first record (-1 for none: a producer
+  that isn't idempotent).
+*/
+type Idempotence {
+  id: Int = -1
+  epoch: Int = -1
+  sequence: Int = -1
+}
+
+// Codec numbers, as the batch's attributes hold them.
+fn codec_number(name: String) -> Int {
+  match name {
+    "gzip" -> 1
+    "snappy" -> 2
+    "lz4" -> 3
+    "zstd" -> 4
+    _ -> 0
+  }
+}
+
+fn codec_name(n: Int) -> String {
+  match n {
+    1 -> "gzip"
+    2 -> "snappy"
+    3 -> "lz4"
+    4 -> "zstd"
+    _ -> "none"
+  }
+}
+
+/*
+  A batch of records, offsets from 0 (the broker gives the real ones).
+  Times are relative to the first record's; `now` stands in for records
+  without one.
+*/
+fn encode_batch(records: List[Record], p: Idempotence, codec: String, level: Int, now: Int) -> Bytes! {
+  var base_time = -1
+  var max_time = -1
+  for r in records {
+    let t = if r.timestamp > 0 { r.timestamp } else { now }
+    if base_time < 0 or t < base_time {
+      base_time = t
+    }
+    if t > max_time {
+      max_time = t
+    }
+  }
+
+  var body = wire.writer()
+  var delta = 0
+  for r in records {
+    let t = if r.timestamp > 0 { r.timestamp } else { now }
+    let one = encode_record(r, t - base_time, delta)
+    body.varint(one.len())
+    body.raw(one)
+    delta += 1
+  }
+
+  let number = codec_number(codec)
+  let packed = if number == 0 { body.done() } else { compress(codec, level, body.done())? }
+
+  // From the attributes to the end: what the CRC covers.
+  var tail = wire.writer()
+  tail.int16(number)
+  tail.int32(records.len() - 1)
+  tail.int64(base_time)
+  tail.int64(max_time)
+  tail.int64(p.id)
+  tail.int16(p.epoch)
+  tail.int32(p.sequence)
+  tail.int32(records.len())
+  tail.raw(packed)
+  let covered = tail.done()
+
+  var w = wire.writer()
+  w.int64(0)
+  w.int32(covered.len() + 9)
+  w.int32(-1)
+  w.int8(2)
+  w.int32(wire.crc32c(covered, 0, covered.len()))
+  w.raw(covered)
+  w.done()
+}
+
+// One record, without its length.
+private fn encode_record(r: Record, time_delta: Int, offset_delta: Int) -> Bytes {
+  var w = wire.writer()
+  w.int8(0)
+  w.varint(time_delta)
+  w.varint(offset_delta)
+  w.varbytes(r.key)
+  w.varbytes(r.value)
+  w.varint(r.headers.len())
+  for h in r.headers {
+    w.varbytes(h.key.to_bytes())
+    w.varbytes(h.value)
+  }
+  w.done()
+}
+
+// ================================================================ reading batches
+
+/*
+  The records in what a Fetch gave for one partition: whole batches one
+  after another, the last possibly cut short (the broker stops at a size,
+  not at a batch's end), which is left for the next fetch. Control
+  records (transaction markers) are skipped; so are records before
+  `from` (a batch read from its start), and, when `aborted` is given,
+  records of aborted transactions.
+*/
+type Batches {
+  records: List[Record]
+
+  // The offset after the last batch read whole: where to fetch next
+  // when the records end early (a batch of control records only).
+  next: Int
+
+  // A batch too big for the fetch size: whole, but not one record of it
+  // fitted. The fetch needs more room.
+  too_big: Bool
+}
+
+type Aborted {
+  producer: Int
+  first: Int
+}
+
+fn decode_batches(topic: String, partition: Int, data: Bytes, from: Int, aborted: List[Aborted], check_crc: Bool) -> Batches! {
+  var out: List[Record] = []
+  var at = 0
+  var next = from
+  var open_aborts = aborted
+  var aborting: List[Int] = []
+
+  while at + 17 <= data.len() {
+    let base = data.int64_be(at)
+    let size = data.int32_be(at + 8)
+    let magic = data.byte(at + 16)
+    if size < 0 {
+      return Invalid("kafka: a batch of {size} bytes in {topic}/{partition}")
+    }
+    if at + 12 + size > data.len() {
+      // Cut short: the rest comes with the next fetch.
+      if out.len() == 0 and next == from and at == 0 {
+        return Batches(out, next, true)
+      }
+      return Batches(out, next, false)
+    }
+    let whole = data.slice(at, at + 12 + size)
+    at += 12 + size
+
+    if magic < 2 {
+      let old = decode_message_set(topic, partition, whole, from)?
+      for r in old {
+        out.push(r)
+        next = r.offset + 1
+      }
+      continue
+    }
+
+    let got = decode_batch(topic, partition, whole, check_crc)?
+    next = got.last + 1
+
+    // Transactions: a producer's aborted records are skipped from its
+    // first offset until its abort marker.
+    for a in open_aborts {
+      if a.first <= got.last and not has_int(aborting, a.producer) {
+        aborting.push(a.producer)
+      }
+    }
+    if got.control {
+      if got.transactional and has_int(aborting, got.producer) {
+        aborting = without_int(aborting, got.producer)
+        open_aborts = without_producer(open_aborts, got.producer)
+      }
+      continue
+    }
+    if got.transactional and has_int(aborting, got.producer) {
+      continue
+    }
+
+    for r in got.records {
+      if r.offset >= from {
+        out.push(r)
+      }
+    }
+    if base < 0 {
+      return Invalid("kafka: a batch at offset {base} in {topic}/{partition}")
+    }
+  }
+  Batches(out, next, false)
+}
+
+type Decoded {
+  records: List[Record]
+  last: Int
+  control: Bool
+  transactional: Bool
+  producer: Int
+}
+
+// One v2 batch.
+private fn decode_batch(topic: String, partition: Int, b: Bytes, check_crc: Bool) -> Decoded! {
+  var r = wire.reader(b)
+  r.int64()
+  let base = r.n
+  r.int32()
+  r.int32()
+  let epoch = r.n
+  r.int8()
+  r.uint32()
+  let crc = r.n
+  if check_crc and wire.crc32c(b, 21, b.len()) != crc {
+    return Invalid("kafka: a damaged batch at offset {base} in {topic}/{partition} (its CRC doesn't match)")
+  }
+  r.int16()
+  let attributes = r.n
+  r.int32()
+  let last = base + r.n
+  r.int64()
+  let base_time = r.n
+  r.int64()
+  let max_time = r.n
+  r.int64()
+  let producer = r.n
+  r.int16()
+  r.int32()
+  r.int32()
+  let count = r.n
+  let codec = attributes & 7
+  let log_append = (attributes & 8) != 0
+  let transactional = (attributes & 16) != 0
+  let control = (attributes & 32) != 0
+  if r.bad {
+    return Invalid("kafka: a batch header cut short in {topic}/{partition}")
+  }
+
+  let packed = b.slice(r.at, b.len())
+  let plain = if codec == 0 { packed } else { decompress(codec_name(codec), packed)? }
+  var rr = wire.reader(plain)
+  var out: List[Record] = []
+  for _i in 0..count {
+    rr.varint()
+    let length = rr.n
+    let start = rr.at
+    rr.int8()
+    rr.varint()
+    let time_delta = rr.n
+    rr.varint()
+    let offset_delta = rr.n
+    rr.varbytes()
+    let key = rr.odata
+    rr.varbytes()
+    let value = rr.odata
+    rr.varint()
+    let nh = rr.n
+    var headers: List[Header] = []
+    for _h in 0..nh {
+      rr.varbytes()
+      let hk = rr.data.to_string() ?? ""
+      rr.varbytes()
+      headers.push(Header(hk, rr.odata))
+    }
+    if rr.bad or rr.at - start != length {
+      return Invalid("kafka: a record that can't be read in {topic}/{partition} at offset {base + offset_delta}")
+    }
+    let t = if log_append { max_time } else { base_time + time_delta }
+    out.push(Record(topic: topic, key: key, value: value, headers: headers, partition: partition, timestamp: t, offset: base + offset_delta, epoch: epoch))
+  }
+  Decoded(out, last, control, transactional, producer)
+}
+
+/*
+  An old message set (magic 0 and 1): each message its own offset, size,
+  CRC-32 and attributes; compressed messages wrap a message set inside.
+*/
+private fn decode_message_set(topic: String, partition: Int, b: Bytes, from: Int) -> List[Record]! {
+  var out: List[Record] = []
+  var at = 0
+  while at + 12 <= b.len() {
+    let offset = b.int64_be(at)
+    let size = b.int32_be(at + 8)
+    if size < 14 or at + 12 + size > b.len() {
+      return out
+    }
+    var r = wire.reader(b.slice(at + 12, at + 12 + size))
+    at += 12 + size
+    r.uint32()
+    r.int8()
+    let magic = r.n
+    r.int8()
+    let attributes = r.n
+    var t = -1
+    if magic == 1 {
+      r.int64()
+      t = r.n
+    }
+    r.bytes(false)
+    let key = r.odata
+    r.bytes(false)
+    let value = r.odata
+    if r.bad {
+      return Invalid("kafka: an old-format message that can't be read in {topic}/{partition}")
+    }
+    let codec = attributes & 7
+    if codec != 0 {
+      let inner = decompress(codec_name(codec), value ?? "".to_bytes())?
+      let nested = decode_message_set(topic, partition, inner, from)?
+
+      // Inner offsets are relative in v1 (the wrapper holds the last).
+      let shift = if magic == 1 and nested.len() > 0 { offset - (nested[nested.len() - 1]).offset } else { 0 }
+      for m in nested {
+        var moved = m
+        moved.offset = m.offset + shift
+        if moved.offset >= from {
+          out.push(moved)
+        }
+      }
+      continue
+    }
+    if offset >= from {
+      out.push(Record(topic: topic, key: key, value: value, partition: partition, timestamp: t, offset: offset))
+    }
+  }
+  out
+}
+
+private fn has_int(xs: List[Int], x: Int) -> Bool {
+  for v in xs {
+    if v == x {
+      return true
+    }
+  }
+  false
+}
+
+private fn without_int(xs: List[Int], x: Int) -> List[Int] {
+  var out: List[Int] = []
+  for v in xs {
+    if v != x {
+      out.push(v)
+    }
+  }
+  out
+}
+
+private fn without_producer(xs: List[Aborted], producer: Int) -> List[Aborted] {
+  var out: List[Aborted] = []
+  for a in xs {
+    if a.producer != producer {
+      out.push(a)
+    }
+  }
+  out
+}
+
+// ================================================================ compression
+
+fn compress(codec: String, level: Int, data: Bytes) -> Bytes! {
+  match codec {
+    "gzip" -> {
+      if level > 0 and level <= 9 {
+        return gzip.compress_level(data, level)
+      }
+      gzip.compress(data)
+    }
+    _ -> Invalid("kafka: {codec} compression isn't available yet")
+  }
+}
+
+fn decompress(codec: String, data: Bytes) -> Bytes! {
+  match codec {
+    "gzip" -> gzip.decompress(data)
+    _ -> Invalid("kafka: records compressed with {codec}, which isn't available yet")
+  }
+}
+
+// ================================================================ the producer
+
+// Where a record was written.
+type Produced {
+  topic: String
+  partition: Int
+
+  // -1 with acks 0 (the broker says nothing), or for a record a retry
+  // found already written.
+  offset: Int
+  timestamp: Int
+}
+
+// What the producer process is told.
+enum Push {
+  Add(r: Record, reply: Channel[Produced!])
+  Sent(batches: List[Batch], answer: Got!)
+  Flush(done: Channel[Bool])
+  Stop
+}
+
+// Records on their way to one partition, in one batch.
+type Batch {
+  topic: String
+  partition: Int
+  records: List[Record]
+  replies: List[Channel[Produced!]]
+  added: List[Int]
+  bytes: Int = 0
+  sequence: Int = -1
+  pid: Int = -1
+  epoch: Int = -1
+  tries: Int = 0
+  not_before: Int = 0
+  started: Int = 0
+}
+
+/*
+  The producer process. Records wait per partition until their batch is
+  sent: at once (`linger` 0) while the partition has no batch on its
+  way, after `linger`, or when the batch is full. One batch per partition
+  is on its way at a time, so records keep their order through retries;
+  batches for different partitions led by the same broker travel in one
+  request.
+*/
+private fn producer(c: Client) {
+  let s = c.settings
+  var waiting: Map[String, Batch] = {}
+  var flying: Map[String, Bool] = {}
+  var again: Map[String, Batch] = {}
+  var sequences: Map[String, Int] = {}
+  var counts: Map[String, Int] = {}
+  var leaders: Map[String, Int] = {}
+  var sticky: Map[String, Int] = {}
+  var turns: Map[String, Int] = {}
+  var flushers: List[Channel[Bool]] = []
+  var buffered = 0
+  var pid = -1
+  var epoch = -1
+  var next_init = 0
+
+  while true {
+    let now = time.now_ms()
+    let wake = next_wake(waiting, again, s, now)
+    let got = if wake < 0 { c.out.receive() } else { c.out.receive_within(wake) }
+
+    match got {
+      none -> {}
+      some(msg) -> {
+        match msg {
+          Stop -> return
+          Flush(done) -> flushers.push(done)
+          Add(r, reply) -> {
+            // Where it goes: the topic's partitions, then the partitioner.
+            if r.topic == "" {
+              let bad: Produced! = Invalid("kafka: a record needs a topic")
+              reply.send(bad)
+              continue
+            }
+            var count = counts[r.topic] ?? 0
+            if count == 0 {
+              match learn_topic(c, r.topic) {
+                ok(t) -> {
+                  count = t.partitions.len()
+                  counts[r.topic] = count
+                  for p in t.partitions {
+                    leaders["{r.topic}/{p.index}"] = p.leader
+                  }
+                }
+                err(e) -> {
+                  reply.send(carry_produced(e))
+                  continue
+                }
+              }
+            }
+            var partition = r.partition
+            if partition >= count {
+              let bad: Produced! = Invalid("kafka: {r.topic} has {count} partitions, so there's no partition {partition}")
+              reply.send(bad)
+              continue
+            }
+            if partition < 0 {
+              match r.key {
+                some(k) -> {
+                  if s.partitioner != "round-robin" {
+                    partition = wire.key_partition(k, count)
+                  }
+                }
+                none -> {}
+              }
+            }
+            if partition < 0 {
+              if s.partitioner == "round-robin" {
+                let turn = turns[r.topic] ?? 0
+                partition = turn % count
+                turns[r.topic] = turn + 1
+              } else {
+                partition = sticky[r.topic] ?? math.random_int(0, count - 1)
+                sticky[r.topic] = partition
+              }
+            }
+
+            let key = "{r.topic}/{partition}"
+            var b = waiting[key] ?? Batch(topic: r.topic, partition: partition, records: [], replies: [], added: [], started: now)
+            var placed = r
+            placed.partition = partition
+            b.records.push(placed)
+            b.replies.push(reply)
+            b.added.push(now)
+            b.bytes = b.bytes + size_of(placed)
+            waiting[key] = b
+            buffered += 1
+
+            // A full sticky batch: the next records start another one.
+            if b.bytes >= s.batch_bytes and (sticky[r.topic] ?? -1) == partition {
+              sticky[r.topic] = other_partition(partition, count)
+            }
+          }
+          Sent(batches, answer) -> {
+            var results: Map[String, PartitionResult] = {}
+            var lost = ""
+            var lost_retry = false
+            match answer {
+              ok(g) -> {
+                if s.acks != 0 {
+                  results = read_produce(g)
+                }
+              }
+              err(e) -> {
+                lost = e.message
+                lost_retry = (e.fields["retry"] ?? "") == "yes"
+              }
+            }
+            var refresh: List[String] = []
+            for b in batches {
+              let key = "{b.topic}/{b.partition}"
+              flying[key] = false
+              let result = if lost != "" { PartitionResult(-2, -1, -1, lost) } else { results[key] ?? PartitionResult(if s.acks == 0 { 0 } else { -3 }, -1, -1, "") }
+
+              if result.error == 0 or result.error == 46 {
+                // Written (46: a retry of a batch already written).
+                let base = if result.error == 0 { result.offset } else { -1 }
+                for i in 0..b.records.len() {
+                  let r = b.records[i]
+                  let t = if result.log_time >= 0 { result.log_time } else { r.timestamp }
+                  b.replies[i].send(Produced(b.topic, b.partition, if base >= 0 { base + i } else { -1 }, t))
+                }
+                if b.pid == pid and b.sequence >= 0 {
+                  sequences[key] = (b.sequence + b.records.len()) & 2147483647
+                }
+                buffered -= b.records.len()
+                continue
+              }
+
+              let can_retry = (result.error == -2 and lost_retry) or result.error == -3 or retriable(result.error)
+              let expired = s.delivery_ms > 0 and now - b.added[0] >= s.delivery_ms
+              if can_retry and not expired {
+                var later = b
+                later.tries = b.tries + 1
+                later.not_before = now + backoff(s, later.tries)
+                again[key] = later
+                if not has_text(refresh, b.topic) {
+                  refresh.push(b.topic)
+                }
+                continue
+              }
+
+              // A failure for good. Idempotence can't go on from a gap in
+              // the sequence: a new producer id starts the numbering again.
+              let why = if result.error == -2 { lost } else { result.message }
+              fail_batch(b, result.error, why, expired)
+              buffered -= b.records.len()
+              if s.idempotent and (result.error == 45 or result.error == 59 or result.error == 47 or b.sequence >= 0) {
+                pid = -1
+                sequences = {}
+              }
+            }
+
+            // Leaders may have moved: learn them again.
+            for name in refresh {
+              match learn_topic_fresh(c, name) {
+                ok(t) -> {
+                  for p in t.partitions {
+                    leaders["{name}/{p.index}"] = p.leader
+                  }
+                }
+                err(_e) -> {}
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Records past the delivery time limit fail without being sent.
+    let after = time.now_ms()
+    if s.delivery_ms > 0 {
+      for key in waiting.keys() {
+        let b = waiting[key] ?? Batch(topic: "", partition: 0, records: [], replies: [], added: [])
+        if b.records.len() > 0 and after - b.added[0] >= s.delivery_ms and not (flying[key] ?? false) {
+          fail_batch(b, -4, "", true)
+          buffered -= b.records.len()
+          waiting.remove(key)
+        }
+      }
+    }
+
+    // A producer id first, for idempotent writes.
+    if s.idempotent and pid < 0 and (waiting.len() > 0 or again.len() > 0) and after >= next_init {
+      match init_producer_id(c) {
+        ok(ids) -> {
+          pid = ids[0]
+          epoch = ids[1]
+          sequences = {}
+        }
+        err(_e) -> next_init = after + s.backoff_ms
+      }
+    }
+
+    // What can go now, by leader.
+    if not s.idempotent or pid >= 0 {
+      var by_leader: Map[Int, List[Batch]] = {}
+      let forcing = flushers.len() > 0
+
+      for key in again.keys() {
+        let b = again[key] ?? Batch(topic: "", partition: 0, records: [], replies: [], added: [])
+        if b.not_before <= after and not (flying[key] ?? false) {
+          var resend = b
+          if b.pid != pid {
+            // A new producer id since: the batch is numbered again.
+            resend.pid = pid
+            resend.epoch = epoch
+            resend.sequence = if s.idempotent { sequences[key] ?? 0 } else { -1 }
+          }
+          let leader = leaders[key] ?? -1
+          var list = by_leader[leader] ?? []
+          list.push(resend)
+          by_leader[leader] = list
+          flying[key] = true
+          again.remove(key)
+        }
+      }
+
+      for key in waiting.keys() {
+        let b = waiting[key] ?? Batch(topic: "", partition: 0, records: [], replies: [], added: [])
+        let ready = s.linger == 0 or forcing or b.bytes >= s.batch_bytes or after - b.started >= s.linger
+        if b.records.len() == 0 or (flying[key] ?? false) or (again[key] ?? none_batch()).records.len() > 0 or not ready {
+          continue
+        }
+        let parts = split_batch(b, s.batch_bytes)
+        var first = parts[0]
+        first.pid = pid
+        first.epoch = epoch
+        first.sequence = if s.idempotent { sequences[key] ?? 0 } else { -1 }
+        let leader = leaders[key] ?? -1
+        var list = by_leader[leader] ?? []
+        list.push(first)
+        by_leader[leader] = list
+        flying[key] = true
+        if parts.len() > 1 {
+          var rest = parts[1]
+          rest.started = after
+          waiting[key] = rest
+        } else {
+          waiting.remove(key)
+        }
+        if (sticky[b.topic] ?? -1) == b.partition {
+          sticky[b.topic] = other_partition(b.partition, counts[b.topic] ?? 1)
+        }
+      }
+
+      for leader in by_leader.keys() {
+        let batches = by_leader[leader] ?? []
+        spawn send_batches(c, leader, batches)
+      }
+    }
+
+    if flushers.len() > 0 and buffered == 0 {
+      for f in flushers {
+        f.send(true)
+      }
+      flushers = []
+    }
+  }
+}
+
+// What one partition's answer to Produce said.
+type PartitionResult {
+  error: Int
+  offset: Int
+  log_time: Int
+  message: String
+}
+
+private fn none_batch() -> Batch {
+  Batch(topic: "", partition: 0, records: [], replies: [], added: [])
+}
+
+// How long to wait before the next try: doubling, up to the limit.
+private fn backoff(s: Settings, tries: Int) -> Int {
+  var wait = s.backoff_ms
+  for _i in 1..tries {
+    wait = wait * 2
+    if wait >= s.max_backoff_ms {
+      return s.max_backoff_ms
+    }
+  }
+  wait
+}
+
+// How long the producer process may wait before something is due: a
+// lingering batch, a retry, a delivery time limit. -1: nothing is.
+private fn next_wake(waiting: Map[String, Batch], again: Map[String, Batch], s: Settings, now: Int) -> Int {
+  var wake = -1
+  for b in waiting.values() {
+    if b.records.len() == 0 {
+      continue
+    }
+    var due = b.started + s.linger
+    if s.delivery_ms > 0 {
+      due = earliest(due, b.added[0] + s.delivery_ms)
+    }
+    wake = earliest_wake(wake, due - now)
+  }
+  for b in again.values() {
+    wake = earliest_wake(wake, b.not_before - now)
+  }
+  wake
+}
+
+private fn earliest(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
+}
+
+private fn earliest_wake(wake: Int, ms: Int) -> Int {
+  let m = if ms < 1 { 1 } else { ms }
+  if wake < 0 or m < wake { m } else { wake }
+}
+
+// A partition other than `p` (for sticky batches), at random.
+private fn other_partition(p: Int, count: Int) -> Int {
+  if count <= 1 {
+    return 0
+  }
+  let n = math.random_int(0, count - 2)
+  if n >= p { n + 1 } else { n }
+}
+
+// About how many bytes a record takes in a batch.
+private fn size_of(r: Record) -> Int {
+  var n = 21
+  match r.key {
+    some(k) -> n += k.len()
+    none -> {}
+  }
+  match r.value {
+    some(v) -> n += v.len()
+    none -> {}
+  }
+  for h in r.headers {
+    n += h.key.len() + 4
+    match h.value {
+      some(v) -> n += v.len()
+      none -> {}
+    }
+  }
+  n
+}
+
+// A batch cut where it reaches `max` bytes (at least one record goes).
+private fn split_batch(b: Batch, max: Int) -> List[Batch] {
+  if b.bytes <= max {
+    return [b]
+  }
+  var first = Batch(topic: b.topic, partition: b.partition, records: [], replies: [], added: [], started: b.started)
+  var rest = Batch(topic: b.topic, partition: b.partition, records: [], replies: [], added: [], started: b.started)
+  for i in 0..b.records.len() {
+    let r = b.records[i]
+    let size = size_of(r)
+    if rest.records.len() == 0 and (first.records.len() == 0 or first.bytes + size <= max) {
+      first.records.push(r)
+      first.replies.push(b.replies[i])
+      first.added.push(b.added[i])
+      first.bytes = first.bytes + size
+    } else {
+      rest.records.push(r)
+      rest.replies.push(b.replies[i])
+      rest.added.push(b.added[i])
+      rest.bytes = rest.bytes + size
+    }
+  }
+  [first, rest]
+}
+
+// Every record of a batch fails: with the error code's kind, or as
+// timed out.
+private fn fail_batch(b: Batch, code: Int, message: String, expired: Bool) {
+  let where_to = "{b.topic} partition {b.partition}"
+  for reply in b.replies {
+    if expired {
+      let late: Produced! = Unavailable("kafka: a record for {where_to} wasn't written within the delivery timeout", {"timeout": "yes"})
+      reply.send(late)
+    } else if code < 0 {
+      let lost: Produced! = Unavailable("kafka: writing to {where_to}: {message}", {"retry": "yes"})
+      reply.send(lost)
+    } else {
+      reply.send(produced_failure(code, if message != "" { "{where_to}: {message}" } else { where_to }))
+    }
+  }
+}
+
+private fn produced_failure(code: Int, what: String) -> Produced! {
+  failure(code, what)?
+  Produced("", -1, -1, -1)
+}
+
+private fn carry_produced(e: Error) -> Produced! {
+  return e
+}
+
+private fn has_text(xs: List[String], x: String) -> Bool {
+  for v in xs {
+    if v == x {
+      return true
+    }
+  }
+  false
+}
+
+// A topic's partitions and leaders; NotFound when it doesn't exist.
+private fn learn_topic(c: Client, name: String) -> Topic! {
+  let m = c.metadata([name], false)?
+  topic_of(c, m, name)
+}
+
+private fn learn_topic_fresh(c: Client, name: String) -> Topic! {
+  let m = c.metadata([name], true)?
+  topic_of(c, m, name)
+}
+
+private fn topic_of(c: Client, m: Metadata, name: String) -> Topic! {
+  match m.topic(name) {
+    some(t) -> {
+      if t.error == 3 {
+        // Just created, maybe: ask once more, fresh.
+        let again = c.metadata([name], true)?
+        let t2 = again.topic(name) ?? t
+        if t2.error != 0 {
+          failure(t2.error, "topic {name}")?
+        }
+        return t2
+      }
+      if t.error != 0 {
+        failure(t.error, "topic {name}")?
+      }
+      t
+    }
+    none -> NotFound("kafka: topic {name} doesn't exist", {"code": "3", "name": "UNKNOWN_TOPIC_OR_PARTITION"})
+  }
+}
+
+// InitProducerId: the producer id and epoch idempotent writes use.
+private fn init_producer_id(c: Client) -> List[Int]! {
+  let got = c.call(-1, GENERAL, INIT_PRODUCER_ID, 2, 4, fn(v: Int) => init_producer_body(v))
+  var r = wire.reader(got.body)
+  r.int32()
+  r.int16()
+  let code = r.n
+  r.int64()
+  let id = r.n
+  r.int16()
+  let epoch = r.n
+  check_read(r, "InitProducerId")?
+  if code != 0 {
+    failure(code, "a producer id")?
+  }
+  [id, epoch]
+}
+
+private fn init_producer_body(version: Int) -> Bytes {
+  var w = wire.writer()
+  w.uvarint(0)
+  w.int32(60_000)
+  if version >= 3 {
+    w.int64(-1)
+    w.int16(-1)
+  }
+  w.tags(true)
+  w.done()
+}
+
+// A sender process: one Produce request, its answer back to the producer.
+private fn send_batches(c: Client, leader: Int, batches: List[Batch]) {
+  let s = c.settings
+  var encoded: List[Bytes] = []
+  var good: List[Batch] = []
+  for b in batches {
+    match encode_batch(b.records, Idempotence(b.pid, b.epoch, b.sequence), s.compression, s.compression_level, time.now_ms()) {
+      ok(e) -> {
+        encoded.push(e)
+        good.push(b)
+      }
+      err(e) -> {
+        let none_left: Got! = Invalid(e.message)
+        c.out.send(Sent([b], none_left))
+      }
+    }
+  }
+  if good.len() == 0 {
+    return
+  }
+  let acks = s.acks
+  let timeout = s.request_ms
+  let answer = c.call_once(Request(leader, PRODUCING, PRODUCE, 3, 11, fn(v: Int) => produce_body(good, encoded, acks, timeout, v), timeout, acks == 0))
+  c.out.send(Sent(good, answer))
+}
+
+/*
+  Produce v3-v11: v9 and newer are flexible (compact lengths, tagged
+  fields), the older ones not; the fields are the same.
+*/
+private fn produce_body(batches: List[Batch], encoded: List[Bytes], acks: Int, timeout_ms: Int, version: Int) -> Bytes {
+  let flexible = version >= 9
+  var topics: List[String] = []
+  for b in batches {
+    if not has_text(topics, b.topic) {
+      topics.push(b.topic)
+    }
+  }
+  var w = wire.writer()
+  w.nullable_str(none, flexible)
+  w.int16(acks)
+  w.int32(timeout_ms)
+  w.array_len(topics.len(), flexible)
+  for t in topics {
+    w.str(t, flexible)
+    var count = 0
+    for b in batches {
+      if b.topic == t {
+        count += 1
+      }
+    }
+    w.array_len(count, flexible)
+    for i in 0..batches.len() {
+      let b = batches[i]
+      if b.topic == t {
+        w.int32(b.partition)
+        if flexible {
+          w.compact_bytes(encoded[i])
+        } else {
+          w.bytes32(encoded[i])
+        }
+        w.tags(flexible)
+      }
+    }
+    w.tags(flexible)
+  }
+  w.tags(flexible)
+  w.done()
+}
+
+// Produce's answer, by "topic/partition".
+private fn read_produce(g: Got) -> Map[String, PartitionResult] {
+  let v = g.version
+  let flexible = v >= 9
+  var out: Map[String, PartitionResult] = {}
+  var r = wire.reader(g.body)
+  r.array(flexible)
+  let nt = r.n
+  for _i in 0..nt {
+    r.str(flexible)
+    let name = r.s
+    r.array(flexible)
+    let np = r.n
+    for _j in 0..np {
+      r.int32()
+      let index = r.n
+      r.int16()
+      let error = r.n
+      r.int64()
+      let offset = r.n
+      r.int64()
+      let log_time = r.n
+      if v >= 5 {
+        r.int64()
+      }
+      var message = ""
+      if v >= 8 {
+        r.array(flexible)
+        let ne = r.n
+        for _k in 0..ne {
+          r.int32()
+          r.str(flexible)
+          if message == "" {
+            message = r.s
+          }
+          r.tags(flexible)
+        }
+        r.str(flexible)
+        if r.s != "" {
+          message = r.s
+        }
+      }
+      r.tags(flexible)
+      out["{name}/{index}"] = PartitionResult(error, offset, log_time, message)
+    }
+    r.tags(flexible)
+  }
+  if r.bad {
+    return {}
+  }
+  out
+}
+
+// ---------------------------------------------------------------- making records
+
+// A record with a text key ("" for none: the partitioner chooses) and a
+// text value.
+fn record(topic_name: String, key: String, value: String) -> Record {
+  Record(topic: topic_name, key: if key == "" { none } else { key.to_bytes() }, value: value.to_bytes())
+}
+
+// A record with bytes, either of which may be null.
+fn record_bytes(topic_name: String, key: Bytes?, value: Bytes?) -> Record {
+  Record(topic: topic_name, key: key, value: value)
+}
+
+// ---------------------------------------------------------------- what a broker speaks
+
+/*
+  The newest version of each API a broker speaks, by API key (ApiVersions),
+  on a connection of its own.
+*/
+fn api_versions(c: Client, node: Int) -> Map[Int, Int]! {
+  let m = c.metadata([], false)?
+  for b in m.brokers {
+    if b.node == node {
+      let opened = open(Address(b.host, b.port), c.settings)?
+      opened.link.close()
+      return opened.versions
+    }
+  }
+  NotFound("kafka: there's no broker {node}")
+}
+
+// ================================================================ fetching
+
+// Offsets with a meaning, for where to start.
+let START = -2
+let END = -1
+
+// Where to start reading one partition: an offset, START or END.
+type Start {
+  topic: String
+  partition: Int
+  offset: Int
+}
+
+// A partition being read: the next offset, and the leader's epoch seen.
+type Position {
+  topic: String
+  partition: Int
+  offset: Int
+  epoch: Int = -1
+  leader: Int = -1
+}
+
+// What a fetch brought for one partition.
+type Fetched {
+  topic: String
+  partition: Int
+  error: Int
+  high_watermark: Int
+  records: List[Record]
+  next: Int
+  too_big: Bool
+}
+
+/*
+  Fetch v4-v12 for some partitions led by one broker: records from each
+  position on, waiting up to `max_wait_ms` for `min_bytes`. v12 is
+  flexible; v13 and newer name topics by id, which this client doesn't
+  use.
+*/
+private fn fetch_from(c: Client, leader: Int, positions: List[Position], max_wait_ms: Int) -> List[Fetched]! {
+  let s = c.settings
+  let got = c.call_within(leader, FETCHING, FETCH, 4, 12, fn(v: Int) => fetch_body(s, positions, max_wait_ms, v), s.request_ms + max_wait_ms)
+  let v = got.version
+  let flexible = v >= 12
+  var r = wire.reader(got.body)
+  r.int32()
+  if v >= 7 {
+    r.int16()
+    let code = r.n
+    r.int32()
+    if code != 0 {
+      failure(code, "fetch from broker {leader}")?
+    }
+  }
+  var out: List[Fetched] = []
+  r.array(flexible)
+  let nt = r.n
+  for _i in 0..nt {
+    r.str(flexible)
+    let name = r.s
+    r.array(flexible)
+    let np = r.n
+    for _j in 0..np {
+      r.int32()
+      let index = r.n
+      r.int16()
+      let error = r.n
+      r.int64()
+      let high = r.n
+      r.int64()
+      if v >= 5 {
+        r.int64()
+      }
+      var aborted: List[Aborted] = []
+      r.array(flexible)
+      let na = r.n
+      for _k in 0..na {
+        r.int64()
+        let producer = r.n
+        r.int64()
+        aborted.push(Aborted(producer, r.n))
+        r.tags(flexible)
+      }
+      if v >= 11 {
+        r.int32()
+      }
+      r.bytes(flexible)
+      let data = r.data
+      r.tags(flexible)
+      check_read(r, "Fetch")?
+
+      let from = position_of(positions, name, index)
+      if error != 0 {
+        out.push(Fetched(name, index, error, high, [], from, false))
+        continue
+      }
+      let batches = decode_batches(name, index, data, from, aborted, true)?
+      out.push(Fetched(name, index, 0, high, batches.records, batches.next, batches.too_big))
+    }
+    r.tags(flexible)
+  }
+  check_read(r, "Fetch")?
+  out
+}
+
+private fn position_of(positions: List[Position], name: String, index: Int) -> Int {
+  for p in positions {
+    if p.topic == name and p.partition == index {
+      return p.offset
+    }
+  }
+  0
+}
+
+private fn fetch_body(s: Settings, positions: List[Position], max_wait_ms: Int, v: Int) -> Bytes {
+  let flexible = v >= 12
+  var topics: List[String] = []
+  for p in positions {
+    if not has_text(topics, p.topic) {
+      topics.push(p.topic)
+    }
+  }
+  var w = wire.writer()
+  w.int32(-1)
+  w.int32(max_wait_ms)
+  w.int32(s.min_bytes)
+  w.int32(s.max_bytes)
+  w.int8(if s.read_committed { 1 } else { 0 })
+  if v >= 7 {
+    w.int32(0)
+    w.int32(-1)
+  }
+  w.array_len(topics.len(), flexible)
+  for t in topics {
+    w.str(t, flexible)
+    var count = 0
+    for p in positions {
+      if p.topic == t {
+        count += 1
+      }
+    }
+    w.array_len(count, flexible)
+    for p in positions {
+      if p.topic == t {
+        w.int32(p.partition)
+        if v >= 9 {
+          w.int32(p.epoch)
+        }
+        w.int64(p.offset)
+        if v >= 12 {
+          w.int32(-1)
+        }
+        if v >= 5 {
+          w.int64(-1)
+        }
+        w.int32(s.partition_bytes)
+        w.tags(flexible)
+      }
+    }
+    w.tags(flexible)
+  }
+  if v >= 7 {
+    w.array_len(0, flexible)
+  }
+  if v >= 11 {
+    w.str(s.rack, flexible)
+  }
+  w.tags(flexible)
+  w.done()
+}
+
+// ================================================================ consuming
+
+/*
+  A consumer: a process that owns its partitions and positions. `poll`
+  gives the next records; in a group, heartbeats go on between polls, and
+  a rebalance waits for the next `poll`, so records being handled are
+  never taken away mid-way (franz-go's BlockRebalanceOnPoll).
+*/
+type Consumer {
+  box: Channel[Want]
+
+  // The next records: whatever arrived, after waiting up to the fetch's
+  // max wait for some. Positions move past what's returned.
+  fn poll(self) -> List[Record]! {
+    let reply: Channel[List[Record]!] = channel(1)
+    self.box.send(PollIt(reply))
+    match reply.receive() {
+      some(got) -> got
+      none -> Unavailable("kafka: the consumer is closed")
+    }
+  }
+
+  // Commits the positions of every record `poll` returned (a group).
+  fn commit(self) -> ! {
+    self.commit_positions([])?
+  }
+
+  // Commits these records as done: the next offset after each.
+  fn commit_records(self, records: List[Record]) -> ! {
+    var at: List[Position] = []
+    for r in records {
+      at = upto(at, Position(topic: r.topic, partition: r.partition, offset: r.offset + 1, epoch: r.epoch))
+    }
+    self.commit_positions(at)?
+  }
+
+  // Commits exact offsets (the next to read) of some partitions.
+  fn commit_positions(self, at: List[Position]) -> ! {
+    let reply: Channel[Bool!] = channel(1)
+    self.box.send(CommitIt(at, reply))
+    let _done = reply.receive() ?? closed_bool()
+  }
+
+  // The partitions this consumer reads now, with their next offsets.
+  fn assigned(self) -> List[Position] {
+    let reply: Channel[List[Position]] = channel(1)
+    self.box.send(AssignedTo(reply))
+    reply.receive() ?? []
+  }
+
+  // Reads a partition from `offset` on (START, END or an offset).
+  fn seek(self, topic_name: String, partition: Int, offset: Int) {
+    self.box.send(SeekTo(Position(topic: topic_name, partition: partition, offset: offset)))
+  }
+
+  // Stops fetching these topics (their positions stay), or starts again.
+  fn pause(self, topics: List[String]) {
+    self.box.send(PauseTopics(topics, true))
+  }
+
+  fn resume(self, topics: List[String]) {
+    self.box.send(PauseTopics(topics, false))
+  }
+
+  // Commits (with auto commit), leaves the group, and ends the consumer.
+  fn close(self) {
+    let reply: Channel[Bool] = channel(1)
+    self.box.send(CloseIt(reply))
+    reply.receive()
+  }
+}
+
+enum Want {
+  PollIt(reply: Channel[List[Record]!])
+  CommitIt(at: List[Position], reply: Channel[Bool!])
+  AssignedTo(reply: Channel[List[Position]])
+  SeekTo(p: Position)
+  PauseTopics(topics: List[String], on: Bool)
+  CloseIt(reply: Channel[Bool])
+}
+
+// The highest position per partition.
+private fn upto(at: List[Position], p: Position) -> List[Position] {
+  var out: List[Position] = []
+  var found = false
+  for q in at {
+    if q.topic == p.topic and q.partition == p.partition {
+      found = true
+      out.push(if p.offset > q.offset { p } else { q })
+    } else {
+      out.push(q)
+    }
+  }
+  if not found {
+    out.push(p)
+  }
+  out
+}
+
+/*
+  Reads every partition of these topics, without a group: from the start,
+  or from the end with `reset_offset("end")`. Nothing is committed.
+*/
+fn consume_topics(c: Client, topics: List[String]) -> Consumer! {
+  let m = c.metadata(topics, false)?
+  var starts: List[Start] = []
+  for name in topics {
+    let t = topic_of(c, m, name)?
+    for p in t.partitions {
+      starts.push(Start(name, p.index, if c.settings.reset_to_end { END } else { START }))
+    }
+  }
+  consume_partitions(c, starts)
+}
+
+// Reads exactly these partitions, each from its own offset.
+fn consume_partitions(c: Client, starts: List[Start]) -> Consumer! {
+  var positions: List[Position] = []
+  for s in starts {
+    positions.push(Position(topic: s.topic, partition: s.partition, offset: s.offset))
+  }
+  let box: Channel[Want] = channel()
+  spawn consumer(c, box, Membership(group: "", topics: []), positions)
+  Consumer(box)
+}
+
+/*
+  Joins a consumer group: the group's members share the topics'
+  partitions, each read by one member, from the group's committed
+  offsets. The first `poll` joins.
+*/
+fn join_group(c: Client, group: String, topics: List[String]) -> Consumer! {
+  if group == "" {
+    return Invalid("kafka: a group needs a name")
+  }
+  if topics.len() == 0 {
+    return Invalid("kafka: a group consumer needs topics")
+  }
+  for b in c.settings.balancers {
+    if b != "cooperative-sticky" and b != "sticky" and b != "range" and b != "roundrobin" {
+      return Invalid("kafka: the balancers are cooperative-sticky, sticky, range and roundrobin, not {b}")
+    }
+  }
+  let box: Channel[Want] = channel()
+  spawn consumer(c, box, Membership(group: group, topics: topics), [])
+  Consumer(box)
+}
+
+// Where a member stands in its group.
+type Membership {
+  group: String
+  topics: List[String]
+  member: String = ""
+  generation: Int = -1
+  coordinator: Int = -1
+  protocol: String = ""
+  joined: Bool = false
+  rejoin: Bool = true
+  last_beat: Int = 0
+}
+
+// The consumer process.
+private fn consumer(c: Client, box: Channel[Want], start: Membership, first: List[Position]) {
+  let s = c.settings
+  var g = start
+  var positions: Map[String, Position] = {}
+  for p in first {
+    positions["{p.topic}/{p.partition}"] = p
+  }
+  var handed: Map[String, Position] = {}
+  var paused: List[String] = []
+  var last_commit = time.now_ms()
+  let grouped = g.group != ""
+
+  while true {
+    // Heartbeats and auto commits are due between polls too.
+    let now = time.now_ms()
+    var wait = -1
+    if grouped and g.joined {
+      wait = earliest_wake(wait, g.last_beat + s.heartbeat_ms - now)
+      if s.auto_commit {
+        wait = earliest_wake(wait, last_commit + s.commit_every_ms - now)
+      }
+    }
+    let got = if wait < 0 { box.receive() } else { box.receive_within(wait) }
+
+    if grouped and g.joined {
+      let t = time.now_ms()
+      if t - g.last_beat >= s.heartbeat_ms {
+        g = heartbeat(c, g)
+      }
+      if s.auto_commit and t - last_commit >= s.commit_every_ms {
+        commit_now(c, g, handed) catch _e {}
+        last_commit = t
+      }
+    }
+
+    match got {
+      none -> {}
+      some(want) -> {
+        match want {
+          PollIt(reply) -> {
+            // Rebalances happen here, when the records handed out before
+            // are done with.
+            var failed = ""
+            var failure_error: Error? = none
+            var tries = 0
+            while grouped and g.rejoin and failed == "" {
+              if s.auto_commit {
+                commit_now(c, g, handed) catch _e {}
+                last_commit = time.now_ms()
+              }
+              match rebalance(c, g, positions) {
+                ok(after) -> {
+                  g = after.membership
+                  positions = after.positions
+                  handed = keep_only(handed, positions)
+                }
+                err(e) -> {
+                  tries += 1
+                  if (e.fields["retry"] ?? "") != "yes" or tries > s.retries {
+                    failed = e.message
+                    failure_error = e
+                  } else {
+                    time.sleep(backoff(s, tries))
+                  }
+                }
+              }
+            }
+            match failure_error {
+              some(e) -> {
+                reply.send(carry_records(e))
+                continue
+              }
+              none -> {}
+            }
+
+            match poll_once(c, positions, paused, g) {
+              ok(round) -> {
+                positions = round.positions
+                for r in round.records {
+                  handed["{r.topic}/{r.partition}"] = Position(topic: r.topic, partition: r.partition, offset: r.offset + 1, epoch: r.epoch)
+                }
+                if round.rejoin {
+                  g.rejoin = true
+                }
+                g.last_beat = round.last_beat
+                reply.send(round.records)
+              }
+              err(e) -> reply.send(carry_records(e))
+            }
+          }
+          CommitIt(at, reply) -> {
+            var marks = handed
+            if at.len() > 0 {
+              marks = {}
+              for p in at {
+                marks["{p.topic}/{p.partition}"] = p
+              }
+            }
+            match commit_now(c, g, marks) {
+              ok(_b) -> reply.send(true)
+              err(e) -> reply.send(carry_bool(e))
+            }
+          }
+          AssignedTo(reply) -> reply.send(positions.values())
+          SeekTo(p) -> positions["{p.topic}/{p.partition}"] = p
+          PauseTopics(topics, on) -> {
+            for t in topics {
+              if on and not has_text(paused, t) {
+                paused.push(t)
+              }
+            }
+            if not on {
+              var still: List[String] = []
+              for t in paused {
+                if not has_text(topics, t) {
+                  still.push(t)
+                }
+              }
+              paused = still
+            }
+          }
+          CloseIt(reply) -> {
+            if grouped and g.joined {
+              if s.auto_commit {
+                commit_now(c, g, handed) catch _e {}
+              }
+              leave_group(c, g) catch _e {}
+            }
+            reply.send(true)
+            return
+          }
+        }
+      }
+    }
+  }
+}
+
+private fn carry_records(e: Error) -> List[Record]! {
+  return e
+}
+
+private fn closed_bool() -> Bool! {
+  return Unavailable("kafka: the consumer is closed")
+}
+
+private fn carry_bool(e: Error) -> Bool! {
+  return e
+}
+
+private fn keep_only(handed: Map[String, Position], positions: Map[String, Position]) -> Map[String, Position] {
+  var out: Map[String, Position] = {}
+  for k in handed.keys() {
+    if positions.has(k) {
+      out[k] = handed[k] ?? Position(topic: "", partition: 0, offset: 0)
+    }
+  }
+  out
+}
+
+// One poll: START/END resolved, then a fetch from every leader at once.
+type Round {
+  records: List[Record]
+  positions: Map[String, Position]
+  rejoin: Bool
+  last_beat: Int
+}
+
+private fn poll_once(c: Client, at: Map[String, Position], paused: List[String], g: Membership) -> Round! {
+  let s = c.settings
+  var positions = resolve_positions(c, at)?
+  var membership = g
+  var rejoin = false
+  var records: List[Record] = []
+
+  let names = topics_of(positions)
+  if names.len() == 0 {
+    // Nothing assigned (yet): wait as a fetch would, heartbeating.
+    let until = time.now_ms() + s.max_wait_ms
+    while time.now_ms() < until {
+      time.sleep(earliest(s.heartbeat_ms, left(until)))
+      if membership.joined {
+        membership = heartbeat(c, membership)
+        if membership.rejoin {
+          return Round([], positions, true, membership.last_beat)
+        }
+      }
+    }
+    return Round([], positions, false, membership.last_beat)
+  }
+
+  let m = c.metadata(names, false)?
+  var by_leader: Map[Int, List[Position]] = {}
+  for key in positions.keys() {
+    let p = positions[key] ?? Position(topic: "", partition: 0, offset: 0)
+    if has_text(paused, p.topic) {
+      continue
+    }
+    var leader = -1
+    var epoch = -1
+    match m.topic(p.topic) {
+      some(t) -> {
+        for part in t.partitions {
+          if part.index == p.partition {
+            leader = part.leader
+            epoch = part.epoch
+          }
+        }
+      }
+      none -> {}
+    }
+    var placed = p
+    placed.leader = leader
+    placed.epoch = epoch
+    var list = by_leader[leader] ?? []
+    list.push(placed)
+    by_leader[leader] = list
+  }
+
+  // One fetcher per leader; heartbeats while they wait.
+  let results: Channel[List[Fetched]!] = channel()
+  var waiting = 0
+  for leader in by_leader.keys() {
+    let list = by_leader[leader] ?? []
+    spawn fetcher(c, leader, list, results)
+    waiting += 1
+  }
+  var refresh = false
+  var failure_seen: Error? = none
+  while waiting > 0 {
+    let wait = if membership.joined { s.heartbeat_ms } else { s.max_wait_ms + s.request_ms }
+    match results.receive_within(wait) {
+      some(got) -> {
+        waiting -= 1
+        match got {
+          ok(fetched) -> {
+            for f in fetched {
+              let key = "{f.topic}/{f.partition}"
+              var p = positions[key] ?? Position(topic: f.topic, partition: f.partition, offset: 0)
+              if f.error == 1 {
+                // Out of range: deleted by retention, or a wrong seek.
+                p.offset = if s.reset_to_end { END } else { START }
+                positions[key] = p
+                continue
+              }
+              if f.error != 0 {
+                if retriable(f.error) {
+                  refresh = true
+                  continue
+                }
+                failure_seen = error_of(f.error, "fetching {key}")
+                continue
+              }
+              for r in f.records {
+                records.push(r)
+              }
+              p.offset = f.next
+              positions[key] = p
+            }
+          }
+          err(e) -> {
+            if (e.fields["retry"] ?? "") == "yes" {
+              refresh = true
+            } else {
+              failure_seen = e
+            }
+          }
+        }
+      }
+      none -> {}
+    }
+    if membership.joined and time.now_ms() - membership.last_beat >= s.heartbeat_ms {
+      membership = heartbeat(c, membership)
+      if membership.rejoin {
+        rejoin = true
+      }
+    }
+  }
+  if refresh {
+    c.metadata(names, true) catch _e {}
+  }
+  match failure_seen {
+    some(e) -> {
+      if records.len() == 0 {
+        return e
+      }
+    }
+    none -> {}
+  }
+  Round(records, positions, rejoin or membership.rejoin, membership.last_beat)
+}
+
+private fn error_of(code: Int, what: String) -> Error? {
+  match fail_with(code, what) {
+    ok(_b) -> none
+    err(e) -> e
+  }
+}
+
+private fn fail_with(code: Int, what: String) -> Bool! {
+  failure(code, what)?
+  true
+}
+
+private fn fetcher(c: Client, leader: Int, positions: List[Position], results: Channel[List[Fetched]!]) {
+  results.send(fetch_from(c, leader, positions, c.settings.max_wait_ms))
+}
+
+private fn topics_of(positions: Map[String, Position]) -> List[String] {
+  var out: List[String] = []
+  for p in positions.values() {
+    if not has_text(out, p.topic) {
+      out.push(p.topic)
+    }
+  }
+  out
+}
+
+// START and END turned into real offsets (ListOffsets).
+private fn resolve_positions(c: Client, at: Map[String, Position]) -> Map[String, Position]! {
+  var out = at
+  var need_start: List[String] = []
+  var need_end: List[String] = []
+  for p in at.values() {
+    if p.offset == START and not has_text(need_start, p.topic) {
+      need_start.push(p.topic)
+    }
+    if p.offset == END and not has_text(need_end, p.topic) {
+      need_end.push(p.topic)
+    }
+  }
+  if need_start.len() > 0 {
+    for o in start_offsets(c, need_start)? {
+      let key = "{o.topic}/{o.partition}"
+      match out[key] {
+        some(p) -> {
+          if p.offset == START {
+            out[key] = Position(topic: p.topic, partition: p.partition, offset: o.offset, epoch: o.epoch)
+          }
+        }
+        none -> {}
+      }
+    }
+  }
+  if need_end.len() > 0 {
+    for o in end_offsets(c, need_end)? {
+      let key = "{o.topic}/{o.partition}"
+      match out[key] {
+        some(p) -> {
+          if p.offset == END {
+            out[key] = Position(topic: p.topic, partition: p.partition, offset: o.offset, epoch: o.epoch)
+          }
+        }
+        none -> {}
+      }
+    }
+  }
+  out
+}
+
+// ================================================================ consumer groups
+
+// The broker coordinating a group (FindCoordinator v3).
+fn find_coordinator(c: Client, group: String) -> Int! {
+  let got = c.call(-1, GENERAL, FIND_COORDINATOR, 3, 3, fn(v: Int) => coordinator_body(group))
+  var r = wire.reader(got.body)
+  r.int32()
+  r.int16()
+  let code = r.n
+  r.compact_string()
+  let message = r.s
+  r.int32()
+  let node = r.n
+  check_read(r, "FindCoordinator")?
+  if code != 0 {
+    failure(code, "the coordinator of group {group}{if message != "" { ": " + message } else { "" }}")?
+  }
+  node
+}
+
+private fn coordinator_body(group: String) -> Bytes {
+  var w = wire.writer()
+  w.compact_string(group)
+  w.int8(0)
+  w.tags(true)
+  w.done()
+}
+
+/*
+  A heartbeat: the member is alive. A rebalance (another member joined or
+  left) marks the membership for a rejoin at the next poll; a member the
+  group forgot (its session ran out) starts again.
+*/
+private fn heartbeat(c: Client, g: Membership) -> Membership {
+  var m = g
+  m.last_beat = time.now_ms()
+  let s = c.settings
+  let group = g.group
+  let got = c.call_once(Request(g.coordinator, GENERAL, HEARTBEAT, 4, 4, fn(v: Int) => heartbeat_body(group, g.generation, g.member, s.instance), s.request_ms, false))
+  match got {
+    ok(answer) -> {
+      var r = wire.reader(answer.body)
+      r.int32()
+      r.int16()
+      let code = r.n
+      if code == 27 {
+        m.rejoin = true
+      } else if code == 25 or code == 22 or code == 82 {
+        m.rejoin = true
+        m.joined = false
+        if code == 25 {
+          m.member = ""
+        }
+      } else if code == 16 or code == 15 or code == 14 {
+        m.coordinator = find_coordinator(c, group) ?? m.coordinator
+      }
+    }
+    err(_e) -> {
+      m.coordinator = find_coordinator(c, group) ?? m.coordinator
+    }
+  }
+  m
+}
+
+private fn heartbeat_body(group: String, generation: Int, member: String, instance: String) -> Bytes {
+  var w = wire.writer()
+  w.compact_string(group)
+  w.int32(generation)
+  w.compact_string(member)
+  w.compact_nullable_string(if instance == "" { none } else { instance })
+  w.tags(true)
+  w.done()
+}
+
+// What a rebalance leaves: the membership, and the partitions to read.
+type Rebalanced {
+  membership: Membership
+  positions: Map[String, Position]
+}
+
+/*
+  Joins (or rejoins) the group, and takes the partitions given. With an
+  eager protocol (range, roundrobin, sticky) every partition is given up
+  first; with cooperative-sticky only the partitions that move are, so
+  the others keep being read through the rebalance (KIP-429).
+*/
+private fn rebalance(c: Client, g: Membership, positions: Map[String, Position]) -> Rebalanced! {
+  let s = c.settings
+  var m = g
+  if m.coordinator < 0 {
+    m.coordinator = find_coordinator(c, m.group)?
+  }
+  let cooperative = all_cooperative(s.balancers)
+  var owned = positions
+  if not cooperative {
+    owned = {}
+  }
+
+  /*
+    JoinGroup then SyncGroup, again as long as the group says to: a new
+    member first learns its id (MEMBER_ID_REQUIRED), a rebalance that
+    started meanwhile (REBALANCE_IN_PROGRESS), a member or generation
+    the group no longer knows, a coordinator that moved.
+  */
+  var mine = Synced(-1, [])
+  var tries = 0
+  while true {
+    tries += 1
+    if tries > s.retries + 10 {
+      return Unavailable("kafka: group {m.group} kept rebalancing", {"retry": "yes"})
+    }
+    if m.coordinator < 0 {
+      m.coordinator = find_coordinator(c, m.group)?
+    }
+    let joined = join_once(c, m, owned)?
+    if joined.code == 79 {
+      m.member = joined.member
+      continue
+    }
+    if again_code(joined.code) {
+      m = after_code(m, joined.code)
+      time.sleep(backoff(s, tries))
+      continue
+    }
+    if joined.code != 0 {
+      failure(joined.code, "joining group {m.group}")?
+    }
+    m.member = joined.member
+    m.generation = joined.generation
+    m.protocol = joined.protocol
+
+    // The leader shares the partitions out.
+    var plan: Map[String, List[TopicPartitions]] = {}
+    if joined.leader == joined.member {
+      var subscribed: List[String] = []
+      for member in joined.members {
+        for t in member.topics {
+          if not has_text(subscribed, t) {
+            subscribed.push(t)
+          }
+        }
+      }
+      let meta = c.metadata(subscribed, true)?
+      var counts: Map[String, Int] = {}
+      for t in subscribed {
+        match meta.topic(t) {
+          some(info) -> {
+            if info.error == 0 {
+              counts[t] = info.partitions.len()
+            }
+          }
+          none -> {}
+        }
+      }
+      plan = assign(joined.protocol, joined.members, counts)
+    }
+
+    mine = sync_once(c, m, plan)?
+    if again_code(mine.code) {
+      m = after_code(m, mine.code)
+      continue
+    }
+    if mine.code != 0 {
+      failure(mine.code, "syncing group {m.group}")?
+    }
+    break
+  }
+
+  // Partitions kept keep their positions; new ones start from the
+  // group's committed offsets (or the reset policy).
+  var next: Map[String, Position] = {}
+  var fresh: List[TopicPartitions] = []
+  var revoked = false
+  for tp in mine.assigned {
+    for p in tp.partitions {
+      let key = "{tp.topic}/{p}"
+      match owned[key] {
+        some(pos) -> next[key] = pos
+        none -> fresh = add_partition(fresh, tp.topic, p)
+      }
+    }
+  }
+  for key in owned.keys() {
+    if not next.has(key) {
+      revoked = true
+    }
+  }
+  if fresh.len() > 0 {
+    let committed = fetch_committed(c, m.group, fresh)?
+    for tp in fresh {
+      for p in tp.partitions {
+        let key = "{tp.topic}/{p}"
+        let at = committed[key] ?? -1
+        let offset = if at >= 0 { at } else if s.reset_to_end { END } else { START }
+        next[key] = Position(topic: tp.topic, partition: p, offset: offset)
+      }
+    }
+  }
+
+  m.joined = true
+  m.last_beat = time.now_ms()
+
+  // Cooperative: partitions given up are now free; the group rebalances
+  // again so their new owners get them.
+  m.rejoin = cooperative and revoked
+  Rebalanced(m, next)
+}
+
+// Codes that mean "join again", not a failure.
+private fn again_code(code: Int) -> Bool {
+  code == 27 or code == 25 or code == 22 or code == 16 or code == 15 or code == 14
+}
+
+private fn after_code(g: Membership, code: Int) -> Membership {
+  var m = g
+  if code == 25 {
+    m.member = ""
+  }
+  if code == 16 or code == 15 {
+    m.coordinator = -1
+  }
+  m
+}
+
+private fn all_cooperative(names: List[String]) -> Bool {
+  for n in names {
+    if n != "cooperative-sticky" {
+      return false
+    }
+  }
+  names.len() > 0
+}
+
+// A member, as JoinGroup's answer gives it to the leader.
+type MemberSub {
+  id: String
+  instance: String
+  topics: List[String]
+  owned: List[TopicPartitions]
+  generation: Int
+}
+
+type Joined {
+  code: Int
+  generation: Int
+  protocol: String
+  leader: String
+  member: String
+  members: List[MemberSub]
+}
+
+private fn join_once(c: Client, g: Membership, owned: Map[String, Position]) -> Joined! {
+  let s = c.settings
+  var owned_list: List[TopicPartitions] = []
+  for p in owned.values() {
+    owned_list = add_partition(owned_list, p.topic, p.partition)
+  }
+  var protocols: List[String] = []
+  var metas: List[Bytes] = []
+  for b in s.balancers {
+    protocols.push(b)
+    metas.push(subscription_bytes(g.topics, owned_list, g.generation, s.rack, user_data_for(b, owned_list, g.generation)))
+  }
+  let group = g.group
+  let member = g.member
+  let got = c.call_within(g.coordinator, GENERAL, JOIN_GROUP, 6, 7, fn(v: Int) => join_body(s, group, member, protocols, metas, v), s.rebalance_ms + s.request_ms)
+  let v = got.version
+  var r = wire.reader(got.body)
+  r.int32()
+  r.int16()
+  let code = r.n
+  r.int32()
+  let generation = r.n
+  if v >= 7 {
+    r.compact_string()
+  }
+  r.compact_string()
+  let protocol = r.s
+  r.compact_string()
+  let leader = r.s
+  r.compact_string()
+  let me = r.s
+  var members: List[MemberSub] = []
+  r.array(true)
+  let n = r.n
+  for _i in 0..n {
+    r.compact_string()
+    let id = r.s
+    r.compact_string()
+    let instance = r.s
+    r.bytes(true)
+    members.push(read_subscription(id, instance, r.data))
+    r.tags(true)
+  }
+  r.tags(true)
+  check_read(r, "JoinGroup")?
+  Joined(code, generation, protocol, leader, me, members)
+}
+
+private fn join_body(s: Settings, group: String, member: String, protocols: List[String], metas: List[Bytes], v: Int) -> Bytes {
+  var w = wire.writer()
+  w.compact_string(group)
+  w.int32(s.session_ms)
+  w.int32(s.rebalance_ms)
+  w.compact_string(member)
+  w.compact_nullable_string(if s.instance == "" { none } else { s.instance })
+  w.compact_string("consumer")
+  w.array_len(protocols.len(), true)
+  for i in 0..protocols.len() {
+    w.compact_string(protocols[i])
+    w.compact_bytes(metas[i])
+    w.tags(true)
+  }
+  w.tags(true)
+  w.done()
+}
+
+type Synced {
+  code: Int
+  assigned: List[TopicPartitions]
+}
+
+private fn sync_once(c: Client, g: Membership, plan: Map[String, List[TopicPartitions]]) -> Synced! {
+  let s = c.settings
+  var members: List[String] = []
+  var assignments: List[Bytes] = []
+  for id in plan.keys() {
+    members.push(id)
+    assignments.push(assignment_bytes(plan[id] ?? []))
+  }
+  let group = g.group
+  let got = c.call_within(g.coordinator, GENERAL, SYNC_GROUP, 4, 5, fn(v: Int) => sync_body(s, group, g, members, assignments, v), s.rebalance_ms + s.request_ms)
+  var r = wire.reader(got.body)
+  r.int32()
+  r.int16()
+  let code = r.n
+  if got.version >= 5 {
+    r.compact_string()
+    r.compact_string()
+  }
+  r.bytes(true)
+  let mine = read_assignment(r.data)
+  check_read(r, "SyncGroup")?
+  Synced(code, mine)
+}
+
+private fn sync_body(s: Settings, group: String, g: Membership, members: List[String], assignments: List[Bytes], v: Int) -> Bytes {
+  var w = wire.writer()
+  w.compact_string(group)
+  w.int32(g.generation)
+  w.compact_string(g.member)
+  w.compact_nullable_string(if s.instance == "" { none } else { s.instance })
+  if v >= 5 {
+    w.compact_string("consumer")
+    w.compact_string(g.protocol)
+  }
+  w.array_len(members.len(), true)
+  for i in 0..members.len() {
+    w.compact_string(members[i])
+    w.compact_bytes(assignments[i])
+    w.tags(true)
+  }
+  w.tags(true)
+  w.done()
+}
+
+private fn leave_group(c: Client, g: Membership) -> ! {
+  let s = c.settings
+  let group = g.group
+  let member = g.member
+  let got = c.call(g.coordinator, GENERAL, LEAVE_GROUP, 4, 5, fn(v: Int) => leave_body(group, member, s.instance, v))
+  var r = wire.reader(got.body)
+  r.int32()
+  r.int16()
+  let code = r.n
+  if code != 0 and code != 25 {
+    failure(code, "leaving group {group}")?
+  }
+}
+
+private fn leave_body(group: String, member: String, instance: String, v: Int) -> Bytes {
+  var w = wire.writer()
+  w.compact_string(group)
+  w.array_len(1, true)
+  w.compact_string(member)
+  w.compact_nullable_string(if instance == "" { none } else { instance })
+  if v >= 5 {
+    w.compact_nullable_string("the consumer closed")
+  }
+  w.tags(true)
+  w.tags(true)
+  w.done()
+}
+
+// ---------------------------------------------------------------- committing offsets
+
+// OffsetCommit v8 of these positions, with the member's generation.
+private fn commit_now(c: Client, g: Membership, marks: Map[String, Position]) -> Bool! {
+  if g.group == "" {
+    return Invalid("kafka: only a group consumer commits offsets")
+  }
+  if marks.len() == 0 {
+    return true
+  }
+  let s = c.settings
+  var list: List[Position] = marks.values()
+  let group = g.group
+  let got = c.call(g.coordinator, GENERAL, OFFSET_COMMIT, 8, 8, fn(v: Int) => commit_body(group, g, s.instance, list))
+  var r = wire.reader(got.body)
+  r.int32()
+  r.array(true)
+  let nt = r.n
+  for _i in 0..nt {
+    r.compact_string()
+    let name = r.s
+    r.array(true)
+    let np = r.n
+    for _j in 0..np {
+      r.int32()
+      let index = r.n
+      r.int16()
+      let code = r.n
+      r.tags(true)
+      if code != 0 {
+        failure(code, "committing {name}/{index} for group {group}")?
+      }
+    }
+    r.tags(true)
+  }
+  check_read(r, "OffsetCommit")?
+  true
+}
+
+private fn commit_body(group: String, g: Membership, instance: String, list: List[Position]) -> Bytes {
+  var topics: List[String] = []
+  for p in list {
+    if not has_text(topics, p.topic) {
+      topics.push(p.topic)
+    }
+  }
+  var w = wire.writer()
+  w.compact_string(group)
+  w.int32(g.generation)
+  w.compact_string(g.member)
+  w.compact_nullable_string(if instance == "" { none } else { instance })
+  w.array_len(topics.len(), true)
+  for t in topics {
+    w.compact_string(t)
+    var count = 0
+    for p in list {
+      if p.topic == t {
+        count += 1
+      }
+    }
+    w.array_len(count, true)
+    for p in list {
+      if p.topic == t {
+        w.int32(p.partition)
+        w.int64(p.offset)
+        w.int32(p.epoch)
+        w.compact_nullable_string(none)
+        w.tags(true)
+      }
+    }
+    w.tags(true)
+  }
+  w.tags(true)
+  w.done()
+}
+
+/*
+  A group's committed offsets (OffsetFetch v6-v7), by "topic/partition";
+  -1 where it has none. `partitions` [] asks for all of them.
+*/
+fn fetch_committed(c: Client, group: String, partitions: List[TopicPartitions]) -> Map[String, Int]! {
+  let coordinator = find_coordinator(c, group)?
+  let got = c.call(coordinator, GENERAL, OFFSET_FETCH, 6, 7, fn(v: Int) => offset_fetch_body(group, partitions, v))
+  var r = wire.reader(got.body)
+  r.int32()
+  var out: Map[String, Int] = {}
+  r.array(true)
+  let nt = r.n
+  for _i in 0..nt {
+    r.compact_string()
+    let name = r.s
+    r.array(true)
+    let np = r.n
+    for _j in 0..np {
+      r.int32()
+      let index = r.n
+      r.int64()
+      let offset = r.n
+      r.int32()
+      r.compact_string()
+      r.int16()
+      let code = r.n
+      r.tags(true)
+      if code != 0 {
+        failure(code, "the offsets of {name}/{index} for group {group}")?
+      }
+      out["{name}/{index}"] = offset
+    }
+    r.tags(true)
+  }
+  r.int16()
+  let code = r.n
+  check_read(r, "OffsetFetch")?
+  if code != 0 {
+    failure(code, "the offsets of group {group}")?
+  }
+  out
+}
+
+private fn offset_fetch_body(group: String, partitions: List[TopicPartitions], v: Int) -> Bytes {
+  var w = wire.writer()
+  w.compact_string(group)
+  if partitions.len() == 0 {
+    w.uvarint(0)
+  } else {
+    w.array_len(partitions.len(), true)
+    for tp in partitions {
+      w.compact_string(tp.topic)
+      w.array_len(tp.partitions.len(), true)
+      for p in tp.partitions {
+        w.int32(p)
+      }
+      w.tags(true)
+    }
+  }
+  if v >= 7 {
+    w.bool(true)
+  }
+  w.tags(true)
+  w.done()
+}
+
+// ---------------------------------------------------------------- what members say: subscriptions and assignments
+
+/*
+  ConsumerProtocolSubscription v3, as Java and franz-go write it: the
+  topics, the user data of the balancer, the partitions the member owns,
+  its generation, its rack. Older readers stop where their version ends.
+*/
+fn subscription_bytes(topics: List[String], owned: List[TopicPartitions], generation: Int, rack: String, user_data: Bytes?) -> Bytes {
+  var w = wire.writer()
+  w.int16(3)
+  w.int32(topics.len())
+  for t in topics {
+    w.string(t)
+  }
+  match user_data {
+    some(d) -> w.bytes32(d)
+    none -> w.int32(-1)
+  }
+  w = write_partitions(w, owned)
+  w.int32(generation)
+  w.nullable_string(if rack == "" { none } else { rack })
+  w.done()
+}
+
+// The user data each balancer sends, as Java's: the generation for
+// cooperative-sticky; the owned partitions and generation for sticky.
+private fn user_data_for(balancer: String, owned: List[TopicPartitions], generation: Int) -> Bytes? {
+  if balancer == "cooperative-sticky" {
+    var w = wire.writer()
+    w.int32(generation)
+    return w.done()
+  }
+  if balancer == "sticky" {
+    var w = wire.writer()
+    w = write_partitions(w, owned)
+    w.int32(generation)
+    return w.done()
+  }
+  none
+}
+
+private fn write_partitions(into: wire.Writer, list: List[TopicPartitions]) -> wire.Writer {
+  var w = into
+  w.int32(list.len())
+  for tp in list {
+    w.string(tp.topic)
+    w.int32(tp.partitions.len())
+    for p in tp.partitions {
+      w.int32(p)
+    }
+  }
+  w
+}
+
+fn read_subscription(id: String, instance: String, data: Bytes) -> MemberSub {
+  var r = wire.reader(data)
+  r.int16()
+  let version = r.n
+  var topics: List[String] = []
+  r.array(false)
+  let nt = r.n
+  for _i in 0..nt {
+    r.string()
+    topics.push(r.s)
+  }
+  r.bytes(false)
+  let user_data = r.data
+  var owned: List[TopicPartitions] = []
+  var generation = -1
+  if version >= 1 and not r.bad {
+    owned = read_partitions(r)
+    r.skip(partitions_size(r))
+  }
+  if version >= 2 and r.left() >= 4 {
+    r.int32()
+    generation = r.n
+  }
+  if generation < 0 and user_data.len() == 4 {
+    generation = user_data.int32_be(0)
+  } else if generation < 0 and user_data.len() > 4 {
+    // sticky's user data: the owned partitions, then the generation.
+    var u = wire.reader(user_data)
+    let sticky_owned = read_partitions(u)
+    u.skip(partitions_size(u))
+    if owned.len() == 0 {
+      owned = sticky_owned
+    }
+    if u.left() >= 4 {
+      u.int32()
+      generation = u.n
+    }
+  }
+  MemberSub(id, instance, topics, owned, generation)
+}
+
+// The partitions list at the reader's position (it isn't moved: the
+// caller skips `partitions_size`).
+private fn read_partitions(from: wire.Reader) -> List[TopicPartitions] {
+  var r = from
+  var out: List[TopicPartitions] = []
+  r.array(false)
+  let n = r.n
+  for _i in 0..n {
+    r.string()
+    let name = r.s
+    r.int32s(false)
+    out.push(TopicPartitions(name, r.ints))
+  }
+  if r.bad {
+    return []
+  }
+  out
+}
+
+private fn partitions_size(from: wire.Reader) -> Int {
+  var r = from
+  let before = r.at
+  r.array(false)
+  let n = r.n
+  for _i in 0..n {
+    r.string()
+    r.int32s(false)
+  }
+  if r.bad {
+    return from.left()
+  }
+  r.at - before
+}
+
+// ConsumerProtocolAssignment v0: the partitions, no user data.
+fn assignment_bytes(list: List[TopicPartitions]) -> Bytes {
+  var w = wire.writer()
+  w.int16(0)
+  w = write_partitions(w, list)
+  w.int32(-1)
+  w.done()
+}
+
+fn read_assignment(data: Bytes) -> List[TopicPartitions] {
+  if data.len() < 2 {
+    return []
+  }
+  var r = wire.reader(data)
+  r.int16()
+  read_partitions(r)
+}
+
+// ---------------------------------------------------------------- sharing partitions out
+
+/*
+  The leader's plan: each member's partitions, by the protocol the group
+  agreed on.
+    range               per topic, consecutive partitions, the first
+                        members taking one more when it doesn't divide
+    roundrobin          every partition in turn, to the next member
+                        subscribed to its topic
+    sticky              balanced, each member keeping what it owned
+    cooperative-sticky  sticky, except that a partition moving from one
+                        member to another goes to nobody this round: its
+                        owner gives it up, and the next round hands it on
+*/
+fn assign(protocol: String, members: List[MemberSub], counts: Map[String, Int]) -> Map[String, List[TopicPartitions]] {
+  let sorted = sort_members(members)
+  var plan: Map[String, List[TopicPartitions]] = {}
+  for m in sorted {
+    plan[m.id] = []
+  }
+  if protocol == "range" {
+    return assign_range(sorted, counts, plan)
+  }
+  if protocol == "roundrobin" {
+    return assign_round_robin(sorted, counts, plan)
+  }
+  let target = assign_sticky(sorted, counts, plan)
+  if protocol != "cooperative-sticky" {
+    return target
+  }
+
+  // Withhold partitions another member still owns.
+  var owner: Map[String, String] = {}
+  for m in sorted {
+    for tp in m.owned {
+      for p in tp.partitions {
+        owner["{tp.topic}/{p}"] = m.id
+      }
+    }
+  }
+  var out: Map[String, List[TopicPartitions]] = {}
+  for m in sorted {
+    var keep: List[TopicPartitions] = []
+    for tp in target[m.id] ?? [] {
+      for p in tp.partitions {
+        let held = owner["{tp.topic}/{p}"] ?? m.id
+        if held == m.id {
+          keep = add_partition(keep, tp.topic, p)
+        }
+      }
+    }
+    out[m.id] = keep
+  }
+  out
+}
+
+private fn assign_range(members: List[MemberSub], counts: Map[String, Int], start: Map[String, List[TopicPartitions]]) -> Map[String, List[TopicPartitions]] {
+  var plan = start
+  for t in sorted_texts(counts.keys()) {
+    var subscribed: List[MemberSub] = []
+    for m in members {
+      if has_text(m.topics, t) {
+        subscribed.push(m)
+      }
+    }
+    if subscribed.len() == 0 {
+      continue
+    }
+    let n = counts[t] ?? 0
+    let each = n / subscribed.len()
+    let extra = n % subscribed.len()
+    var next = 0
+    for i in 0..subscribed.len() {
+      let take = each + (if i < extra { 1 } else { 0 })
+      var list = plan[subscribed[i].id] ?? []
+      for p in next..next + take {
+        list = add_partition(list, t, p)
+      }
+      plan[subscribed[i].id] = list
+      next += take
+    }
+  }
+  plan
+}
+
+private fn assign_round_robin(members: List[MemberSub], counts: Map[String, Int], start: Map[String, List[TopicPartitions]]) -> Map[String, List[TopicPartitions]] {
+  var plan = start
+  var turn = 0
+  for t in sorted_texts(counts.keys()) {
+    for p in 0..(counts[t] ?? 0) {
+      for _k in 0..members.len() {
+        let m = members[turn % members.len()]
+        turn += 1
+        if has_text(m.topics, t) {
+          plan[m.id] = add_partition(plan[m.id] ?? [], t, p)
+          break
+        }
+      }
+    }
+  }
+  plan
+}
+
+/*
+  Sticky: every member keeps what it owned (a newer generation's claim
+  wins), up to its fair share; what's left goes, partition by partition,
+  to the subscribed member with the fewest.
+*/
+private fn assign_sticky(members: List[MemberSub], counts: Map[String, Int], start: Map[String, List[TopicPartitions]]) -> Map[String, List[TopicPartitions]] {
+  var plan = start
+  var total = 0
+  for t in counts.keys() {
+    total += counts[t] ?? 0
+  }
+  let fair = if members.len() > 0 { total / members.len() } else { 0 }
+  var extra = if members.len() > 0 { total % members.len() } else { 0 }
+
+  // Claims, newest generation first.
+  var claimed: Map[String, String] = {}
+  var have: Map[String, Int] = {}
+  for m in by_generation(members) {
+    var kept = 0
+    var list: List[TopicPartitions] = []
+    let quota = fair + (if extra > 0 { 1 } else { 0 })
+    for tp in m.owned {
+      if not has_text(m.topics, tp.topic) {
+        continue
+      }
+      for p in tp.partitions {
+        let key = "{tp.topic}/{p}"
+        if p < (counts[tp.topic] ?? 0) and not claimed.has(key) and kept < quota {
+          claimed[key] = m.id
+          list = add_partition(list, tp.topic, p)
+          kept += 1
+        }
+      }
+    }
+    if kept > fair and extra > 0 {
+      extra -= 1
+    }
+    plan[m.id] = list
+    have[m.id] = kept
+  }
+
+  // The rest, to whoever has the fewest.
+  for t in sorted_texts(counts.keys()) {
+    for p in 0..(counts[t] ?? 0) {
+      if claimed.has("{t}/{p}") {
+        continue
+      }
+      var best = ""
+      var fewest = -1
+      for m in members {
+        if not has_text(m.topics, t) {
+          continue
+        }
+        let n = have[m.id] ?? 0
+        if fewest < 0 or n < fewest {
+          best = m.id
+          fewest = n
+        }
+      }
+      if best != "" {
+        plan[best] = add_partition(plan[best] ?? [], t, p)
+        have[best] = fewest + 1
+        claimed["{t}/{p}"] = best
+      }
+    }
+  }
+  plan
+}
+
+// Members by id (Java's order), so every leader plans the same way.
+private fn sort_members(members: List[MemberSub]) -> List[MemberSub] {
+  var ids: List[String] = []
+  for m in members {
+    ids.push(m.id)
+  }
+  var out: List[MemberSub] = []
+  for id in sorted_texts(ids) {
+    for m in members {
+      if m.id == id {
+        out.push(m)
+      }
+    }
+  }
+  out
+}
+
+private fn by_generation(members: List[MemberSub]) -> List[MemberSub] {
+  var out: List[MemberSub] = []
+  var gens: List[Int] = []
+  for m in members {
+    if not has_int(gens, m.generation) {
+      gens.push(m.generation)
+    }
+  }
+  while gens.len() > 0 {
+    var top = gens[0]
+    for g in gens {
+      if g > top {
+        top = g
+      }
+    }
+    for m in members {
+      if m.generation == top {
+        out.push(m)
+      }
+    }
+    gens = without_int(gens, top)
+  }
+  out
+}
+
+// Texts in byte order (insertion sort: lists of members and topics are
+// short).
+fn sorted_texts(xs: List[String]) -> List[String] {
+  var out: List[String] = []
+  for x in xs {
+    var placed: List[String] = []
+    var done = false
+    for y in out {
+      if not done and before(x, y) {
+        placed.push(x)
+        done = true
+      }
+      placed.push(y)
+    }
+    if not done {
+      placed.push(x)
+    }
+    out = placed
+  }
+  out
+}
+
+// Whether `a` comes before `b`, byte by byte.
+fn before(a: String, b: String) -> Bool {
+  let n = if a.len() < b.len() { a.len() } else { b.len() }
+  for i in 0..n {
+    let x = a.byte(i)
+    let y = b.byte(i)
+    if x != y {
+      return x < y
+    }
+  }
+  a.len() < b.len()
+}
+
+// ---------------------------------------------------------------- admin: groups
+
+/*
+  Every group on the cluster (ListGroups v3-v4, asked of every broker,
+  since each coordinates its own share), with its state.
+*/
+fn list_groups(c: Client) -> List[GroupListing]! {
+  let m = c.metadata([], true)?
+  var out: List[GroupListing] = []
+  for b in m.brokers {
+    let got = c.call(b.node, GENERAL, LIST_GROUPS, 3, 4, fn(v: Int) => list_groups_body(v))
+    let v = got.version
+    var r = wire.reader(got.body)
+    r.int32()
+    r.int16()
+    let code = r.n
+    if code != 0 {
+      failure(code, "listing the groups of broker {b.node}")?
+    }
+    r.array(true)
+    let n = r.n
+    for _i in 0..n {
+      r.compact_string()
+      let group = r.s
+      r.compact_string()
+      let kind = r.s
+      var state = ""
+      if v >= 4 {
+        r.compact_string()
+        state = r.s
+      }
+      r.tags(true)
+      out.push(GroupListing(group, kind, state, b.node))
+    }
+    check_read(r, "ListGroups")?
+  }
+  out
+}
+
+private fn list_groups_body(v: Int) -> Bytes {
+  var w = wire.writer()
+  if v >= 4 {
+    w.array_len(0, true)
+  }
+  w.tags(true)
+  w.done()
+}
+
+// A group's state and members, with what each member reads.
+fn describe_group(c: Client, group: String) -> GroupDescription! {
+  let coordinator = find_coordinator(c, group)?
+  let got = c.call(coordinator, GENERAL, DESCRIBE_GROUPS, 5, 5, fn(v: Int) => describe_groups_body(group))
+  var r = wire.reader(got.body)
+  r.int32()
+  r.array(true)
+  r.int16()
+  let code = r.n
+  r.compact_string()
+  let name = r.s
+  r.compact_string()
+  let state = r.s
+  r.compact_string()
+  let kind = r.s
+  r.compact_string()
+  let protocol = r.s
+  var members: List[GroupMember] = []
+  r.array(true)
+  let n = r.n
+  for _i in 0..n {
+    r.compact_string()
+    let id = r.s
+    r.compact_string()
+    let instance = r.s
+    r.compact_string()
+    let client_id = r.s
+    r.compact_string()
+    let host = r.s
+    r.bytes(true)
+    r.bytes(true)
+    let assigned = if kind == "consumer" { read_assignment(r.data) } else { [] }
+    r.tags(true)
+    members.push(GroupMember(id, instance, client_id, host, assigned))
+  }
+  r.int32()
+  r.tags(true)
+  check_read(r, "DescribeGroups")?
+  if code != 0 {
+    failure(code, "describing group {group}")?
+  }
+  GroupDescription(name, state, kind, protocol, members, code)
+}
+
+private fn describe_groups_body(group: String) -> Bytes {
+  var w = wire.writer()
+  w.array_len(1, true)
+  w.compact_string(group)
+  w.bool(false)
+  w.tags(true)
+  w.done()
+}
+
+// Deletes groups that have no members left; each with its result.
+fn delete_groups(c: Client, groups: List[String]) -> List[TopicResult]! {
+  var out: List[TopicResult] = []
+  for group in groups {
+    let coordinator = find_coordinator(c, group)?
+    let got = c.call(coordinator, GENERAL, DELETE_GROUPS, 2, 2, fn(v: Int) => delete_groups_body(group))
+    var r = wire.reader(got.body)
+    r.int32()
+    r.array(true)
+    let n = r.n
+    for _i in 0..n {
+      r.compact_string()
+      let name = r.s
+      r.int16()
+      out.push(TopicResult(name: name, error: r.n, message: ""))
+      r.tags(true)
+    }
+    check_read(r, "DeleteGroups")?
+  }
+  out
+}
+
+private fn delete_groups_body(group: String) -> Bytes {
+  var w = wire.writer()
+  w.array_len(1, true)
+  w.compact_string(group)
+  w.tags(true)
+  w.done()
+}
+
+/*
+  How far behind a group is, per partition of the topics it has
+  committed offsets for: committed offset, the partition's end, the lag.
+  A partition with nothing committed counts from its start.
+*/
+fn group_lag(c: Client, group: String) -> List[GroupOffset]! {
+  let committed = fetch_committed(c, group, [])?
+  var topics: List[String] = []
+  for key in committed.keys() {
+    let name = key.slice(0, last_slash(key))
+    if not has_text(topics, name) {
+      topics.push(name)
+    }
+  }
+  if topics.len() == 0 {
+    return []
+  }
+  let ends = end_offsets(c, topics)?
+  let starts = start_offsets(c, topics)?
+  var out: List[GroupOffset] = []
+  for e in ends {
+    let key = "{e.topic}/{e.partition}"
+    let at = committed[key] ?? -1
+    var from = at
+    if from < 0 {
+      for s in starts {
+        if s.topic == e.topic and s.partition == e.partition {
+          from = s.offset
+        }
+      }
+    }
+    out.push(GroupOffset(e.topic, e.partition, at, e.offset, e.offset - from, ""))
+  }
+  out
+}
+
+private fn last_slash(text: String) -> Int {
+  var at = text.len()
+  for i in 0..text.len() {
+    if text.byte(i) == 47 {
+      at = i
+    }
+  }
+  at
+}
