@@ -1,0 +1,51 @@
+# The second test broker: TLS on 21093, SASL (SCRAM and PLAIN) on 21094,
+# mTLS (client certificates required) on 21095. test.sh mounts it as
+# /etc/redpanda/redpanda.yaml and adds the SASL users.
+redpanda:
+  data_directory: /var/lib/redpanda/data
+  seed_servers: []
+  rpc_server:
+    address: 0.0.0.0
+    port: 33145
+  advertised_rpc_api:
+    address: 127.0.0.1
+    port: 33145
+  admin:
+    - address: 0.0.0.0
+      port: 9644
+  kafka_api:
+    - name: tls
+      address: 0.0.0.0
+      port: 21093
+    - name: sasl
+      address: 0.0.0.0
+      port: 21094
+      authentication_method: sasl
+    - name: mtls
+      address: 0.0.0.0
+      port: 21095
+  advertised_kafka_api:
+    - name: tls
+      address: 127.0.0.1
+      port: 21093
+    - name: sasl
+      address: 127.0.0.1
+      port: 21094
+    - name: mtls
+      address: 127.0.0.1
+      port: 21095
+  kafka_api_tls:
+    - name: tls
+      enabled: true
+      cert_file: /certs/server.pem
+      key_file: /certs/server.key
+      require_client_auth: false
+    - name: mtls
+      enabled: true
+      cert_file: /certs/server.pem
+      key_file: /certs/server.key
+      truststore_file: /certs/ca.pem
+      require_client_auth: true
+  developer_mode: true
+  auto_create_topics_enabled: false
+  sasl_mechanisms: ["SCRAM", "PLAIN"]

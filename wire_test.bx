@@ -1,0 +1,253 @@
+/*
+  Kafka's encoding: what the Writer writes, byte for byte, and what the
+  Reader makes of good and broken input. The checksums and the hash are
+  checked against the values Kafka's own tests use.
+*/
+
+import wire
+
+fn bytes(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? "".to_bytes()
+}
+
+// Java's int: the hash as a signed 32-bit number.
+fn signed(x: Int) -> Int {
+  if x > 2147483647 { x - 4294967296 } else { x }
+}
+
+// ================================================================ the writer
+
+fn test_numbers_are_big_endian() {
+  var w = wire.writer()
+  w.int8(-1)
+  w.int16(258)
+  w.int32(-2)
+  w.int64(1)
+  w.bool(true)
+  w.bool(false)
+  assert_eq(w.len(), 17)
+  assert_eq(w.done().hex(), "ff0102fffffffe00000000000000010100")
+}
+
+fn test_varints_are_seven_bits_a_byte() {
+  var w = wire.writer()
+  w.uvarint(0)
+  w.uvarint(300)
+  w.varint(-1)
+  w.varint(1)
+  w.varint(-65)
+  w.uvarint(-1)
+  assert_eq(w.done().hex(), "00ac02010281" + "01" + "ffffffffffffffffff01")
+}
+
+fn test_strings_and_bytes_in_both_shapes() {
+  var w = wire.writer()
+  w.string("qc")
+  w.nullable_string("mtl")
+  w.nullable_string(none)
+  w.compact_string("a")
+  w.compact_nullable_string("b")
+  w.compact_nullable_string(none)
+  w.compact_bytes("z".to_bytes())
+  w.varbytes("k".to_bytes())
+  w.varbytes(none)
+  w.bytes32("v".to_bytes())
+  w.raw(bytes([9]))
+  assert_eq(w.done().hex(), "00027163" + "00036d746c" + "ffff" + "0261" + "0262" + "00" + "027a" + "026b" + "01" + "0000000176" + "09")
+}
+
+fn test_flexible_switches() {
+  var w = wire.writer()
+  w.array_len(2, true)
+  w.array_len(2, false)
+  w.str("x", true)
+  w.str("x", false)
+  w.nullable_str(none, true)
+  w.nullable_str(none, false)
+  w.tags(true)
+  w.tags(false)
+  assert_eq(w.done().hex(), "03" + "00000002" + "0278" + "000178" + "00" + "ffff" + "00")
+}
+
+// ================================================================ the reader
+
+fn test_the_reader_reads_back_what_the_writer_wrote() {
+  var w = wire.writer()
+  w.int8(-5)
+  w.int16(-300)
+  w.int32(-70000)
+  w.int64(-5000000000)
+  w.bool(true)
+  w.uvarint(16384)
+  w.varint(-12345)
+  w.string("Montréal")
+  w.compact_string("Québec")
+  w.bytes32("data".to_bytes())
+  w.compact_bytes("more".to_bytes())
+  w.varbytes("key".to_bytes())
+  w.array_len(2, false)
+  w.int32(7)
+  w.int32(8)
+  w.int32(4294967295)
+
+  var r = wire.reader(w.done())
+  r.int8()
+  assert_eq(r.n, -5)
+  r.int16()
+  assert_eq(r.n, -300)
+  r.int32()
+  assert_eq(r.n, -70000)
+  r.int64()
+  assert_eq(r.n, -5000000000)
+  r.bool()
+  assert_eq(r.n, 1)
+  r.uvarint()
+  assert_eq(r.n, 16384)
+  r.varint()
+  assert_eq(r.n, -12345)
+  r.str(false)
+  assert_eq(r.s, "Montréal")
+  assert_eq(r.o ?? "", "Montréal")
+  r.str(true)
+  assert_eq(r.s, "Québec")
+  r.bytes(false)
+  assert_eq(r.data.to_string() ?? "", "data")
+  r.bytes(true)
+  assert_eq((r.odata ?? "".to_bytes()).to_string() ?? "", "more")
+  r.varbytes()
+  assert_eq(r.data.to_string() ?? "", "key")
+  r.int32s(false)
+  assert_eq(r.ints.len(), 2)
+  assert_eq(r.ints[1], 8)
+  r.uint32()
+  assert_eq(r.n, 4294967295)
+  assert_eq(r.left(), 0)
+  assert(not r.bad)
+}
+
+fn test_nulls_read_as_none() {
+  var w = wire.writer()
+  w.int16(-1)
+  w.uvarint(0)
+  w.int32(-1)
+  w.uvarint(0)
+  w.varint(-1)
+  w.int32(-1)
+  w.uvarint(0)
+  var r = wire.reader(w.done())
+  r.string()
+  assert_eq(r.s, "")
+  match r.o {
+    some(_v) -> assert(false, "a null string read as text")
+    none -> {}
+  }
+  r.compact_string()
+  assert_eq(r.s, "")
+  r.bytes(false)
+  match r.odata {
+    some(_v) -> assert(false, "null bytes read as bytes")
+    none -> {}
+  }
+  r.bytes(true)
+  assert_eq(r.data.len(), 0)
+  r.varbytes()
+  assert_eq(r.data.len(), 0)
+  r.array(false)
+  assert_eq(r.n, -1)
+  r.array(true)
+  assert_eq(r.n, -1)
+  assert(not r.bad)
+}
+
+fn test_reading_past_the_end_marks_the_reader_bad() {
+  let reads = ["int8", "int16", "int32", "uint32", "int64", "uvarint", "raw", "skip", "string"]
+  for what in reads {
+    var r = wire.reader("".to_bytes())
+    match what {
+      "int8" -> r.int8()
+      "int16" -> r.int16()
+      "int32" -> r.int32()
+      "uint32" -> r.uint32()
+      "int64" -> r.int64()
+      "uvarint" -> r.uvarint()
+      "raw" -> r.raw(1)
+      "skip" -> r.skip(1)
+      _ -> r.string()
+    }
+    assert(r.bad, what)
+    assert_eq(r.n, 0)
+  }
+}
+
+fn test_broken_lengths_mark_the_reader_bad() {
+  // A varint that never ends.
+  var endless = wire.reader(bytes([128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1]))
+  endless.uvarint()
+  assert(endless.bad)
+
+  // Negative sizes.
+  var r = wire.reader(bytes([1, 2]))
+  r.raw(-1)
+  assert(r.bad)
+  var s = wire.reader(bytes([1, 2]))
+  s.skip(-1)
+  assert(s.bad)
+
+  // An array longer than what's left.
+  var a = wire.reader(bytes([0, 0, 0, 9, 1]))
+  a.array(false)
+  assert(a.bad)
+  assert_eq(a.n, 0)
+
+  // Text that isn't UTF-8.
+  var t = wire.reader(bytes([0, 2, 255, 254]))
+  t.string()
+  assert(t.bad)
+  assert_eq(t.s, "")
+}
+
+fn test_tagged_fields_are_skipped() {
+  // Two tagged fields, then a byte that belongs to what follows.
+  var r = wire.reader(bytes([2, 0, 2, 7, 7, 5, 1, 9, 42]))
+  r.tags(true)
+  r.int8()
+  assert_eq(r.n, 42)
+  assert(not r.bad)
+
+  // Not flexible: nothing to skip.
+  var plain = wire.reader(bytes([7, 42]))
+  plain.skip(1)
+  plain.tags(false)
+  plain.int8()
+  assert_eq(plain.n, 42)
+
+  // Cut short: bad, and no endless loop.
+  var cut = wire.reader(bytes([3, 0, 5]))
+  cut.tags(true)
+  assert(cut.bad)
+}
+
+// ================================================================ checksums and hashes
+
+fn test_crc32c_matches_the_standard_check_value() {
+  let b = "123456789".to_bytes()
+  assert_eq(wire.crc32c(b, 0, b.len()), 3808858755)
+  assert_eq(wire.crc32c(b, 0, 0), 0)
+}
+
+fn test_murmur2_matches_java_s() {
+  assert_eq(signed(wire.murmur2("21".to_bytes())), -973932308)
+  assert_eq(signed(wire.murmur2("foobar".to_bytes())), -790332482)
+  assert_eq(signed(wire.murmur2("a-little-bit-long-string".to_bytes())), -985981536)
+  assert_eq(signed(wire.murmur2("a-little-bit-longer-string".to_bytes())), -1486304829)
+  assert_eq(signed(wire.murmur2("lkjh234lh9fiuh90y23oiuhsafujhadof229phr9h19h89h8".to_bytes())), -58897971)
+  assert_eq(signed(wire.murmur2("abc".to_bytes())), 479470107)
+}
+
+fn test_keys_land_where_java_puts_them() {
+  // toPositive(murmur2(key)) % partitions, as Java's default partitioner.
+  let p = wire.key_partition("montreal".to_bytes(), 6)
+  assert_eq(p, (wire.murmur2("montreal".to_bytes()) & 2147483647) % 6)
+  assert(p >= 0 and p < 6)
+  assert_eq(wire.key_partition("".to_bytes(), 3), (wire.murmur2("".to_bytes()) & 2147483647) % 3)
+}

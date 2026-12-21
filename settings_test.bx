@@ -1,0 +1,383 @@
+/*
+  Settings, the environment, and Kafka's error codes: everything that's
+  decided before a byte goes to a broker.
+*/
+
+import env
+import kafka
+
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// The kind a code becomes, and whether it says to try again.
+fn kind_of(code: Int) -> String {
+  match kafka.failure(code, "testing") {
+    ok -> "none"
+    err(e) -> "{kind_name(e.kind)}{if (e.fields["retry"] ?? "") == "yes" { "+retry" } else { "" }}"
+  }
+}
+
+fn failed_with(s: kafka.Settings!) -> String {
+  match s {
+    ok(_v) -> "ok"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ settings
+
+fn test_the_defaults_are_franz_go_s() {
+  let s = kafka.brokers(["127.0.0.1:9092"])
+  assert_eq(s.seeds.len(), 1)
+  assert_eq(s.id, "binx")
+  assert_eq(s.secure, false)
+  assert_eq(kafka.mechanism_of(s.login), "")
+  assert_eq(s.dial_ms, 10_000)
+  assert_eq(s.request_ms, 30_000)
+  assert_eq(s.metadata_ms, 300_000)
+  assert_eq(s.auto_create, false)
+  assert_eq(s.retries, 20)
+  assert_eq(s.acks, -1)
+  assert_eq(s.idempotent, true)
+  assert_eq(s.linger, 0)
+  assert_eq(s.batch_bytes, 1_000_000)
+  assert_eq(s.compression, "none")
+  assert_eq(s.delivery_ms, 120_000)
+  assert_eq(s.partitioner, "sticky")
+  assert_eq(s.max_wait_ms, 5_000)
+  assert_eq(s.session_ms, 45_000)
+  assert_eq(s.balancers.join(","), "cooperative-sticky")
+  assert_eq(s.auto_commit, true)
+}
+
+fn test_each_setting_changes_one_thing() {
+  let s = kafka.brokers(["a:1"])
+    .client_id("depot-montreal")
+    .dial_timeout(2_000)
+    .request_timeout(4_000)
+    .metadata_max_age(60_000)
+    .allow_auto_topic_creation()
+    .retry(3, 50, 400)
+    .linger_ms(5)
+    .batch_max_bytes(64_000)
+    .max_buffered_records(500)
+    .compress("gzip", 6)
+    .delivery_timeout(9_000)
+    .partition_by("round-robin")
+    .fetch(250, 10, 1_000_000, 100_000)
+    .only_committed()
+    .reset_offset("end")
+    .group_timeouts(10_000, 20_000, 1_000)
+    .balance_with(["range", "roundrobin"])
+    .without_auto_commit()
+    .auto_commit_every(700)
+    .instance_id("laval-1")
+    .in_rack("qc-east")
+
+  assert_eq(s.id, "depot-montreal")
+  assert_eq(s.dial_ms, 2_000)
+  assert_eq(s.request_ms, 4_000)
+  assert_eq(s.metadata_ms, 60_000)
+  assert_eq(s.auto_create, true)
+  assert_eq(s.retries, 3)
+  assert_eq(s.backoff_ms, 50)
+  assert_eq(s.max_backoff_ms, 400)
+  assert_eq(s.linger, 5)
+  assert_eq(s.batch_bytes, 64_000)
+  assert_eq(s.max_buffered, 500)
+  assert_eq(s.compression, "gzip")
+  assert_eq(s.compression_level, 6)
+  assert_eq(s.delivery_ms, 9_000)
+  assert_eq(s.partitioner, "round-robin")
+  assert_eq(s.max_wait_ms, 250)
+  assert_eq(s.min_bytes, 10)
+  assert_eq(s.max_bytes, 1_000_000)
+  assert_eq(s.partition_bytes, 100_000)
+  assert_eq(s.read_committed, true)
+  assert_eq(s.reset_to_end, true)
+  assert_eq(s.session_ms, 10_000)
+  assert_eq(s.rebalance_ms, 20_000)
+  assert_eq(s.heartbeat_ms, 1_000)
+  assert_eq(s.balancers.join(","), "range,roundrobin")
+  assert_eq(s.auto_commit, false)
+  assert_eq(s.commit_every_ms, 700)
+  assert_eq(s.instance, "laval-1")
+  assert_eq(s.rack, "qc-east")
+}
+
+fn test_numbers_out_of_range_fall_back_to_the_defaults() {
+  let s = kafka.brokers(["a:1"])
+    .dial_timeout(0)
+    .request_timeout(-5)
+    .metadata_max_age(0)
+    .retry(-1, 0, 0)
+    .linger_ms(-3)
+    .batch_max_bytes(0)
+    .max_buffered_records(0)
+    .delivery_timeout(-1)
+    .fetch(0, 0, 0, 0)
+    .group_timeouts(0, 0, 0)
+    .auto_commit_every(0)
+  assert_eq(s.dial_ms, 10_000)
+  assert_eq(s.request_ms, 30_000)
+  assert_eq(s.metadata_ms, 300_000)
+  assert_eq(s.retries, 0)
+  assert_eq(s.backoff_ms, 100)
+  assert_eq(s.max_backoff_ms, 1_000)
+  assert_eq(s.linger, 0)
+  assert_eq(s.batch_bytes, 1_000_000)
+  assert_eq(s.max_buffered, 10_000)
+  assert_eq(s.delivery_ms, 0)
+  assert_eq(s.max_wait_ms, 5_000)
+  assert_eq(s.min_bytes, 1)
+  assert_eq(s.max_bytes, 50_000_000)
+  assert_eq(s.partition_bytes, 1_000_000)
+  assert_eq(s.session_ms, 45_000)
+  assert_eq(s.rebalance_ms, 60_000)
+  assert_eq(s.heartbeat_ms, 3_000)
+  assert_eq(s.commit_every_ms, 5_000)
+  assert_eq(kafka.brokers(["a:1"]).reset_offset("start").reset_to_end, false)
+}
+
+fn test_tls_settings_turn_tls_on() {
+  assert(kafka.brokers(["a:1"]).with_tls().secure)
+  let t = kafka.brokers(["a:1"]).trusting("ca.pem")
+  assert(t.secure)
+  assert_eq(t.ca, "ca.pem")
+  let m = kafka.brokers(["a:1"]).with_cert("client.pem", "client.key")
+  assert(m.secure)
+  assert_eq(m.cert, "client.pem")
+  assert_eq(m.key, "client.key")
+}
+
+fn test_acks_other_than_all_turn_idempotence_off() {
+  assert_eq(kafka.brokers(["a:1"]).required_acks(1).idempotent, false)
+  assert_eq(kafka.brokers(["a:1"]).required_acks(0).acks, 0)
+  assert_eq(kafka.brokers(["a:1"]).required_acks(-1).idempotent, true)
+  assert_eq(kafka.brokers(["a:1"]).without_idempotence().idempotent, false)
+}
+
+fn test_logins_name_their_mechanism() {
+  assert_eq(kafka.mechanism_of(kafka.plain("depot", "pw")), "PLAIN")
+  assert_eq(kafka.mechanism_of(kafka.scram_sha256("depot", "pw")), "SCRAM-SHA-256")
+  assert_eq(kafka.mechanism_of(kafka.scram_sha512("depot", "pw")), "SCRAM-SHA-512")
+  assert_eq(kafka.mechanism_of(kafka.oauth_bearer("t0k3n")), "OAUTHBEARER")
+  let s = kafka.brokers(["a:1"]).with_login(kafka.plain("depot", "pw"))
+  assert_eq(kafka.mechanism_of(s.login), "PLAIN")
+}
+
+// ================================================================ the environment
+
+fn clear_env() -> ! {
+  for name in ["KAFKA_BROKERS", "KAFKA_CLIENT_ID", "KAFKA_TLS", "KAFKA_CA_FILE", "KAFKA_CERT_FILE", "KAFKA_KEY_FILE", "KAFKA_SASL_MECHANISM", "KAFKA_USERNAME", "KAFKA_PASSWORD", "KAFKA_TOKEN", "KAFKA_COMPRESSION", "KAFKA_ACKS", "KAFKA_LINGER_MS"] {
+    env.set(name, "")?
+  }
+}
+
+fn test_from_env_reads_every_variable() -> ! {
+  clear_env()?
+  env.set("KAFKA_BROKERS", "kafka-1.montreal:9092, kafka-2.laval:9092,")?
+  env.set("KAFKA_CLIENT_ID", "depot-quebec")?
+  env.set("KAFKA_TLS", "true")?
+  env.set("KAFKA_CA_FILE", "ca.pem")?
+  env.set("KAFKA_CERT_FILE", "client.pem")?
+  env.set("KAFKA_KEY_FILE", "client.key")?
+  env.set("KAFKA_SASL_MECHANISM", "scram-sha-512")?
+  env.set("KAFKA_USERNAME", "depot")?
+  env.set("KAFKA_PASSWORD", "Bagel-Mile-End")?
+  env.set("KAFKA_COMPRESSION", "gzip")?
+  env.set("KAFKA_ACKS", "1")?
+  env.set("KAFKA_LINGER_MS", "20")?
+  let s = kafka.from_env()?
+  assert_eq(s.seeds.join("|"), "kafka-1.montreal:9092|kafka-2.laval:9092")
+  assert_eq(s.id, "depot-quebec")
+  assert(s.secure)
+  assert_eq(s.ca, "ca.pem")
+  assert_eq(s.cert, "client.pem")
+  assert_eq(s.key, "client.key")
+  assert_eq(kafka.mechanism_of(s.login), "SCRAM-SHA-512")
+  assert_eq(s.compression, "gzip")
+  assert_eq(s.acks, 1)
+  assert_eq(s.idempotent, false)
+  assert_eq(s.linger, 20)
+}
+
+fn test_from_env_takes_each_mechanism() -> ! {
+  clear_env()?
+  env.set("KAFKA_BROKERS", "a:1")?
+  env.set("KAFKA_USERNAME", "depot")?
+  env.set("KAFKA_PASSWORD", "pw")?
+  env.set("KAFKA_SASL_MECHANISM", "PLAIN")?
+  assert_eq(kafka.mechanism_of(kafka.from_env()?.login), "PLAIN")
+  env.set("KAFKA_SASL_MECHANISM", "SCRAM-SHA-256")?
+  assert_eq(kafka.mechanism_of(kafka.from_env()?.login), "SCRAM-SHA-256")
+  env.set("KAFKA_SASL_MECHANISM", "OAUTHBEARER")?
+  env.set("KAFKA_TOKEN", "t0k3n")?
+  assert_eq(kafka.mechanism_of(kafka.from_env()?.login), "OAUTHBEARER")
+  env.set("KAFKA_ACKS", "0")?
+  assert_eq(kafka.from_env()?.acks, 0)
+  env.set("KAFKA_ACKS", "all")?
+  assert_eq(kafka.from_env()?.acks, -1)
+  env.set("KAFKA_ACKS", "-1")?
+  assert_eq(kafka.from_env()?.acks, -1)
+}
+
+fn test_from_env_names_every_problem_at_once() -> ! {
+  clear_env()?
+  env.set("KAFKA_CERT_FILE", "client.pem")?
+  env.set("KAFKA_SASL_MECHANISM", "SCRAM-SHA-256")?
+  env.set("KAFKA_COMPRESSION", "brotli")?
+  env.set("KAFKA_ACKS", "2")?
+  env.set("KAFKA_LINGER_MS", "soon")?
+  let message = failed_with(kafka.from_env())
+  assert(message.contains("KAFKA_BROKERS is missing"), message)
+  assert(message.contains("KAFKA_CERT_FILE and KAFKA_KEY_FILE go together"), message)
+  assert(message.contains("KAFKA_USERNAME is missing"), message)
+  assert(message.contains("KAFKA_PASSWORD is missing"), message)
+  assert(message.contains("not brotli"), message)
+  assert(message.contains("KAFKA_ACKS is all, 1 or 0, not 2"), message)
+  assert(message.contains("not soon"), message)
+
+  clear_env()?
+  env.set("KAFKA_BROKERS", "a:1")?
+  env.set("KAFKA_SASL_MECHANISM", "OAUTHBEARER")?
+  assert(failed_with(kafka.from_env()).contains("KAFKA_TOKEN is missing"))
+  env.set("KAFKA_SASL_MECHANISM", "GSSAPI")?
+  assert(failed_with(kafka.from_env()).contains("not GSSAPI"))
+
+  match kafka.from_env() {
+    ok(_s) -> assert(false, "GSSAPI was taken")
+    err(e) -> assert_eq(kind_name(e.kind), "Invalid")
+  }
+}
+
+// ================================================================ error codes
+
+fn test_codes_have_kafka_s_names() {
+  assert_eq(kafka.code_name(-1), "UNKNOWN_SERVER_ERROR")
+  assert_eq(kafka.code_name(0), "NONE")
+  assert_eq(kafka.code_name(6), "NOT_LEADER_OR_FOLLOWER")
+  assert_eq(kafka.code_name(36), "TOPIC_ALREADY_EXISTS")
+  assert_eq(kafka.code_name(113), "STALE_MEMBER_EPOCH")
+  assert_eq(kafka.code_name(114), "UNKNOWN_ERROR_114")
+  assert_eq(kafka.code_name(-2), "UNKNOWN_ERROR_-2")
+}
+
+fn test_retriable_codes_are_kafka_s() {
+  assert(kafka.retriable(6))
+  assert(kafka.retriable(15))
+  assert(kafka.retriable(106))
+  assert(not kafka.retriable(0))
+  assert(not kafka.retriable(36))
+  assert(not kafka.retriable(-1))
+}
+
+fn test_each_code_fails_with_the_kind_that_fits() {
+  assert_eq(kind_of(6), "Unavailable+retry")
+  assert_eq(kind_of(3), "NotFound+retry")
+  assert_eq(kind_of(36), "Conflict")
+  assert_eq(kind_of(92), "Conflict")
+  assert_eq(kind_of(68), "Conflict")
+  assert_eq(kind_of(29), "Forbidden")
+  assert_eq(kind_of(30), "Forbidden")
+  assert_eq(kind_of(31), "Forbidden")
+  assert_eq(kind_of(53), "Forbidden")
+  assert_eq(kind_of(58), "Unauthorized")
+  assert_eq(kind_of(33), "Unauthorized")
+  assert_eq(kind_of(34), "Unauthorized")
+  assert_eq(kind_of(93), "Unauthorized")
+  assert_eq(kind_of(69), "NotFound")
+  assert_eq(kind_of(91), "NotFound")
+  assert_eq(kind_of(105), "NotFound")
+  assert_eq(kind_of(17), "Invalid")
+  assert_eq(kind_of(28), "Invalid")
+  assert_eq(kind_of(37), "Invalid")
+  assert_eq(kind_of(44), "Invalid")
+  assert_eq(kind_of(4), "Invalid")
+  assert_eq(kind_of(10), "Invalid")
+  assert_eq(kind_of(87), "Invalid")
+  assert_eq(kind_of(-1), "Failed")
+  assert_eq(kind_of(45), "Failed")
+}
+
+fn test_a_failure_carries_its_code_and_name() {
+  match kafka.failure(36, "creating deliveries") {
+    ok -> assert(false, "no failure")
+    err(e) -> {
+      assert_eq(e.message, "kafka: creating deliveries: TOPIC_ALREADY_EXISTS")
+      assert_eq(e.fields["code"] ?? "", "36")
+      assert_eq(e.fields["name"] ?? "", "TOPIC_ALREADY_EXISTS")
+    }
+  }
+}
+
+// ================================================================ addresses and versions
+
+fn test_addresses_are_host_and_port() -> ! {
+  let a = kafka.parse_address("kafka.montreal:9092")?
+  assert_eq(a.host, "kafka.montreal")
+  assert_eq(a.port, 9092)
+  assert_eq(a.text(), "kafka.montreal:9092")
+  let v6 = kafka.parse_address("[::1]:9093")?
+  assert_eq(v6.host, "::1")
+  assert_eq(v6.port, 9093)
+  for wrong in ["kafka", ":9092", "kafka:0", "kafka:70000", "kafka:http"] {
+    let a = kafka.parse_address(wrong) catch Invalid {
+      kafka.Address("", 0)
+    }
+    assert_eq(a.port, 0)
+  }
+}
+
+fn test_flexible_versions_start_where_kafka_s_do() {
+  assert(kafka.is_flexible(0, 9))
+  assert(not kafka.is_flexible(0, 8))
+  assert(kafka.is_flexible(1, 12))
+  assert(not kafka.is_flexible(1, 11))
+  let firsts = [[2, 6], [3, 9], [8, 8], [9, 6], [10, 3], [11, 6], [12, 4], [13, 4], [14, 4], [15, 5], [16, 3], [18, 3], [19, 5], [20, 4], [21, 2], [22, 2], [32, 4], [36, 2], [37, 2], [42, 2], [44, 1]]
+  for f in firsts {
+    assert(kafka.is_flexible(f[0], f[1]), "API {f[0]} v{f[1]}")
+    assert(not kafka.is_flexible(f[0], f[1] - 1), "API {f[0]} v{f[1] - 1}")
+  }
+  assert(not kafka.is_flexible(17, 1))
+}
+
+fn test_codec_names_and_numbers() {
+  for name in ["none", "gzip", "snappy", "lz4", "zstd"] {
+    assert_eq(kafka.codec_name(kafka.codec_number(name)), name)
+  }
+  assert_eq(kafka.codec_number("brotli"), 0)
+  assert_eq(kafka.codec_name(7), "none")
+}
+
+// ================================================================ connect refuses wrong settings
+
+fn connect_message(s: kafka.Settings) -> String {
+  match kafka.connect(s) {
+    ok(c) -> {
+      c.close()
+      "connected"
+    }
+    err(e) -> "{kind_name(e.kind)}: {e.message}"
+  }
+}
+
+fn test_connect_refuses_wrong_settings_before_dialing() {
+  assert(connect_message(kafka.brokers([])).contains("no brokers"))
+  assert(connect_message(kafka.brokers(["nowhere"])).contains("host:port"))
+  assert(connect_message(kafka.brokers(["a:1"]).compress("brotli", 0)).contains("not brotli"))
+  assert(connect_message(kafka.brokers(["a:1"]).partition_by("random")).contains("not random"))
+  let bad_acks = kafka.brokers(["a:1"])
+  var s = bad_acks.required_acks(1)
+  s.idempotent = true
+  assert(connect_message(s).contains("idempotent writes need acks"))
+}

@@ -617,7 +617,7 @@ private fn flexible_from(api: Int) -> Int {
   }
 }
 
-fn is_flexible(api: Int, version: Int) -> Bool {
+private fn is_flexible(api: Int, version: Int) -> Bool {
   version >= flexible_from(api)
 }
 
@@ -672,7 +672,7 @@ type Got {
 }
 
 // A failure as a result to send on a reply channel, its kind kept.
-fn carry(e: Error) -> Got! {
+private fn carry(e: Error) -> Got! {
   return e
 }
 
@@ -952,7 +952,7 @@ private fn read_frame(link: Link, timeout_ms: Int) -> Bytes! {
 }
 
 // Bytes joined two by two.
-fn join(parts: List[Bytes]) -> Bytes {
+private fn join(parts: List[Bytes]) -> Bytes {
   if parts.len() == 0 {
     return "".to_bytes()
   }
@@ -1113,7 +1113,7 @@ private fn scram_hmac(bits: Int, key: Bytes, data: Bytes) -> Bytes {
 }
 
 // PBKDF2 with HMAC-SHA-512, one 64-byte block (RFC 8018).
-fn pbkdf2_sha512(password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
+private fn pbkdf2_sha512(password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
   var u = crypto.hmac_sha512(password, salt + (Bytes.from_list([0, 0, 0, 1]) ?? "".to_bytes()))
   var out: List[Int] = []
   for i in 0..u.len() {
@@ -1178,19 +1178,16 @@ type Client {
   fn call_once(self, q: Request) -> Got! {
     let node = q.node
     let timeout_ms = q.timeout_ms
-    let routed: Channel[Channel[Call]?] = channel()
+    let routed: Channel[Routed] = channel(1)
     self.box.send(Route(node, q.lane, routed))
-    let conn = routed.receive() ?? none
-    let calls = match conn {
-      some(c) -> c
-      none -> {
-        if node >= 0 {
-          // A broker this client doesn't know (yet): metadata may be old.
-          self.box.send(Forget)
-          return Unavailable("kafka: broker {node} isn't known", {"retry": "yes"})
-        }
-        return Unavailable("kafka: the client is closed")
+    let calls = match routed.receive() ?? ClientClosed {
+      ToLane(c) -> c
+      NoSuchBroker -> {
+        // A broker this client doesn't know (yet): metadata may be old.
+        self.box.send(Forget)
+        return Unavailable("kafka: broker {node} isn't known", {"retry": "yes"})
       }
+      ClientClosed -> return Unavailable("kafka: the client is closed")
     }
     let reply: Channel[Got!] = channel()
     calls.send(Call(q.api, q.min, q.max, q.build, timeout_ms, reply, q.no_answer))
@@ -1231,10 +1228,7 @@ type Client {
   fn produce(self, r: Record) -> Produced! {
     let reply: Channel[Produced!] = channel(1)
     self.out.send(Add(r, reply))
-    match reply.receive() {
-      some(p) -> p
-      none -> Unavailable("kafka: the client closed before the record was written")
-    }
+    reply.receive() ?? closed_produced()
   }
 
   /*
@@ -1251,13 +1245,7 @@ type Client {
     }
     var out: List[Produced!] = []
     for reply in replies {
-      match reply.receive() {
-        some(p) -> out.push(p)
-        none -> {
-          let closed: Produced! = Unavailable("kafka: the client closed before the record was written")
-          out.push(closed)
-        }
-      }
+      out.push(reply.receive() ?? closed_produced())
     }
     out
   }
@@ -1305,11 +1293,18 @@ type Request {
 
 // What the client process is asked.
 enum Ask {
-  Route(node: Int, lane: Int, reply: Channel[Channel[Call]?])
+  Route(node: Int, lane: Int, reply: Channel[Routed])
   Learn(m: Metadata)
   Known(reply: Channel[Metadata?])
   Forget
   Shut
+}
+
+// Where a request goes: a connection process, or why there's none.
+enum Routed {
+  ToLane(calls: Channel[Call])
+  NoSuchBroker
+  ClientClosed
 }
 
 /*
@@ -1338,11 +1333,11 @@ fn connect(s: Settings) -> Client! {
   spawn brain(seeds, s, box)
   let out: Channel[Push] = channel(s.max_buffered)
   let c = Client(s, box, out)
+  spawn producer(c)
   c.metadata([], true) catch e {
     c.close()
     return e
   }
-  spawn producer(c)
   c
 }
 
@@ -1355,10 +1350,15 @@ private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
   var lanes: Map[String, Channel[Call]] = {}
   var latest: Metadata? = none
   var turn = 0
+  var closed = false
 
   for ask in box {
     match ask {
       Route(node, lane, reply) -> {
+        if closed {
+          reply.send(ClientClosed)
+          continue
+        }
         var target = node
         var where_to = Address("", 0)
         if node < 0 {
@@ -1377,19 +1377,19 @@ private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
           match known[node] {
             some(a) -> where_to = a
             none -> {
-              reply.send(none)
+              reply.send(NoSuchBroker)
               continue
             }
           }
         }
         let name = "{target}/{lane}/{where_to.text()}"
         match lanes[name] {
-          some(c) -> reply.send(c)
+          some(c) -> reply.send(ToLane(c))
           none -> {
             let calls: Channel[Call] = channel()
             spawn connection(where_to, s, calls)
             lanes[name] = calls
-            reply.send(calls)
+            reply.send(ToLane(calls))
           }
         }
       }
@@ -1404,10 +1404,14 @@ private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
       Known(reply) -> reply.send(latest)
       Forget -> latest = none
       Shut -> {
+        // The connections end; the process stays, to tell later calls
+        // the client is closed (a send on a closed channel would stop
+        // the caller).
         for c in lanes.values() {
           c.close()
         }
-        box.close()
+        lanes = {}
+        closed = true
       }
     }
   }
@@ -1496,7 +1500,7 @@ private fn metadata_body(topics: List[String], auto: Bool, version: Int) -> Byte
   w.done()
 }
 
-fn zero_uuid() -> Bytes {
+private fn zero_uuid() -> Bytes {
   Bytes.from_list([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) ?? "".to_bytes()
 }
 
@@ -2172,7 +2176,7 @@ private fn delete_records_body(name: String, partition: Int, offset: Int, timeou
 }
 
 // Fails when a reader ran short: the answer wasn't what the version says.
-fn check_read(r: wire.Reader, what: String) -> ! {
+private fn check_read(r: wire.Reader, what: String) -> ! {
   if r.bad {
     return Failed("kafka: a {what} answer that can't be read")
   }
@@ -2265,7 +2269,7 @@ type Idempotence {
 }
 
 // Codec numbers, as the batch's attributes hold them.
-fn codec_number(name: String) -> Int {
+private fn codec_number(name: String) -> Int {
   match name {
     "gzip" -> 1
     "snappy" -> 2
@@ -2275,7 +2279,7 @@ fn codec_number(name: String) -> Int {
   }
 }
 
-fn codec_name(n: Int) -> String {
+private fn codec_name(n: Int) -> String {
   match n {
     1 -> "gzip"
     2 -> "snappy"
@@ -2562,7 +2566,8 @@ private fn decode_message_set(topic: String, partition: Int, b: Bytes, from: Int
     let codec = attributes & 7
     if codec != 0 {
       let inner = decompress(codec_name(codec), value ?? "".to_bytes())?
-      let nested = decode_message_set(topic, partition, inner, from)?
+      // Every inner message, then filtered once its offset is known.
+      let nested = decode_message_set(topic, partition, inner, -1)?
 
       // Inner offsets are relative in v1 (the wrapper holds the last).
       let shift = if magic == 1 and nested.len() > 0 { offset - (nested[nested.len() - 1]).offset } else { 0 }
@@ -2702,7 +2707,10 @@ private fn producer(c: Client) {
       none -> {}
       some(msg) -> {
         match msg {
-          Stop -> return
+          Stop -> {
+            closed_producer(c)
+            return
+          }
           Flush(done) -> flushers.push(done)
           Add(r, reply) -> {
             // Where it goes: the topic's partitions, then the partitioner.
@@ -2772,6 +2780,7 @@ private fn producer(c: Client) {
           }
           Sent(batches, answer) -> {
             var results: Map[String, PartitionResult] = {}
+            var cause: Error? = none
             var lost = ""
             var lost_retry = false
             match answer {
@@ -2781,6 +2790,7 @@ private fn producer(c: Client) {
                 }
               }
               err(e) -> {
+                cause = e
                 lost = e.message
                 lost_retry = (e.fields["retry"] ?? "") == "yes"
               }
@@ -2821,8 +2831,7 @@ private fn producer(c: Client) {
 
               // A failure for good. Idempotence can't go on from a gap in
               // the sequence: a new producer id starts the numbering again.
-              let why = if result.error == -2 { lost } else { result.message }
-              fail_batch(b, result.error, why, expired)
+              fail_batch(b, result.error, result.message, if result.error == -2 { cause } else { none }, expired)
               buffered -= b.records.len()
               if s.idempotent and (result.error == 45 or result.error == 59 or result.error == 47 or b.sequence >= 0) {
                 pid = -1
@@ -2852,7 +2861,7 @@ private fn producer(c: Client) {
       for key in waiting.keys() {
         let b = waiting[key] ?? Batch(topic: "", partition: 0, records: [], replies: [], added: [])
         if b.records.len() > 0 and after - b.added[0] >= s.delivery_ms and not (flying[key] ?? false) {
-          fail_batch(b, -4, "", true)
+          fail_batch(b, -4, "", none, true)
           buffered -= b.records.len()
           waiting.remove(key)
         }
@@ -2936,6 +2945,21 @@ private fn producer(c: Client) {
       flushers = []
     }
   }
+}
+
+// After `close`: records are refused, flushes answered at once.
+private fn closed_producer(c: Client) {
+  for msg in c.out {
+    match msg {
+      Add(_r, reply) -> reply.send(closed_produced())
+      Flush(done) -> done.send(true)
+      _ -> {}
+    }
+  }
+}
+
+private fn closed_produced() -> Produced! {
+  return Unavailable("kafka: the client is closed")
 }
 
 // What one partition's answer to Produce said.
@@ -3046,19 +3070,21 @@ private fn split_batch(b: Batch, max: Int) -> List[Batch] {
   [first, rest]
 }
 
-// Every record of a batch fails: with the error code's kind, or as
-// timed out.
-private fn fail_batch(b: Batch, code: Int, message: String, expired: Bool) {
+/*
+  Every record of a batch fails: as timed out, with the failure that
+  stopped its request (its kind kept), or with the error code's kind.
+*/
+private fn fail_batch(b: Batch, code: Int, message: String, cause: Error?, expired: Bool) {
   let where_to = "{b.topic} partition {b.partition}"
   for reply in b.replies {
     if expired {
       let late: Produced! = Unavailable("kafka: a record for {where_to} wasn't written within the delivery timeout", {"timeout": "yes"})
       reply.send(late)
-    } else if code < 0 {
-      let lost: Produced! = Unavailable("kafka: writing to {where_to}: {message}", {"retry": "yes"})
-      reply.send(lost)
-    } else {
-      reply.send(produced_failure(code, if message != "" { "{where_to}: {message}" } else { where_to }))
+      continue
+    }
+    match cause {
+      some(e) -> reply.send(carry_produced(e))
+      none -> reply.send(produced_failure(code, if message != "" { "{where_to}: {message}" } else { where_to }))
     }
   }
 }
@@ -3484,10 +3510,7 @@ type Consumer {
   fn poll(self) -> List[Record]! {
     let reply: Channel[List[Record]!] = channel(1)
     self.box.send(PollIt(reply))
-    match reply.receive() {
-      some(got) -> got
-      none -> Unavailable("kafka: the consumer is closed")
-    }
+    reply.receive() ?? closed_records()
   }
 
   // Commits the positions of every record `poll` returned (a group).
@@ -3759,12 +3782,30 @@ private fn consumer(c: Client, box: Channel[Want], start: Membership, first: Lis
               leave_group(c, g) catch _e {}
             }
             reply.send(true)
+            closed_consumer(box)
             return
           }
         }
       }
     }
   }
+}
+
+// After `close`: every call fails, or finds nothing.
+private fn closed_consumer(box: Channel[Want]) {
+  for want in box {
+    match want {
+      PollIt(reply) -> reply.send(closed_records())
+      CommitIt(_at, reply) -> reply.send(closed_bool())
+      AssignedTo(reply) -> reply.send([])
+      CloseIt(reply) -> reply.send(true)
+      _ -> {}
+    }
+  }
+}
+
+private fn closed_records() -> List[Record]! {
+  return Unavailable("kafka: the consumer is closed")
 }
 
 private fn carry_records(e: Error) -> List[Record]! {
@@ -4103,7 +4144,7 @@ private fn rebalance(c: Client, g: Membership, positions: Map[String, Position])
     if m.coordinator < 0 {
       m.coordinator = find_coordinator(c, m.group)?
     }
-    let joined = join_once(c, m, owned)?
+    let joined = join_once(c, m, owned, positions)?
     if joined.code == 79 {
       m.member = joined.member
       continue
@@ -4240,17 +4281,20 @@ type Joined {
   members: List[MemberSub]
 }
 
-private fn join_once(c: Client, g: Membership, owned: Map[String, Position]) -> Joined! {
+/*
+  One JoinGroup. `owned` goes in the subscription (cooperative: what the
+  member keeps reading); `previous`, what it read before the rebalance,
+  goes in sticky's user data, so an eager sticky group stays sticky.
+*/
+private fn join_once(c: Client, g: Membership, owned: Map[String, Position], previous: Map[String, Position]) -> Joined! {
   let s = c.settings
-  var owned_list: List[TopicPartitions] = []
-  for p in owned.values() {
-    owned_list = add_partition(owned_list, p.topic, p.partition)
-  }
+  let owned_list = partitions_of(owned)
+  let previous_list = partitions_of(previous)
   var protocols: List[String] = []
   var metas: List[Bytes] = []
   for b in s.balancers {
     protocols.push(b)
-    metas.push(subscription_bytes(g.topics, owned_list, g.generation, s.rack, user_data_for(b, owned_list, g.generation)))
+    metas.push(subscription_bytes(g.topics, owned_list, g.generation, s.rack, user_data_for(b, previous_list, g.generation)))
   }
   let group = g.group
   let member = g.member
@@ -4286,6 +4330,14 @@ private fn join_once(c: Client, g: Membership, owned: Map[String, Position]) -> 
   r.tags(true)
   check_read(r, "JoinGroup")?
   Joined(code, generation, protocol, leader, me, members)
+}
+
+private fn partitions_of(positions: Map[String, Position]) -> List[TopicPartitions] {
+  var out: List[TopicPartitions] = []
+  for p in positions.values() {
+    out = add_partition(out, p.topic, p.partition)
+  }
+  out
 }
 
 private fn join_body(s: Settings, group: String, member: String, protocols: List[String], metas: List[Bytes], v: Int) -> Bytes {
@@ -4602,16 +4654,18 @@ fn read_subscription(id: String, instance: String, data: Bytes) -> MemberSub {
     r.int32()
     generation = r.n
   }
-  if generation < 0 and user_data.len() == 4 {
-    generation = user_data.int32_be(0)
-  } else if generation < 0 and user_data.len() > 4 {
-    // sticky's user data: the owned partitions, then the generation.
+  if user_data.len() == 4 {
+    // cooperative-sticky's user data: the generation.
+    if generation < 0 {
+      generation = user_data.int32_be(0)
+    }
+  } else if user_data.len() > 4 {
+    // sticky's user data: the partitions owned before, then the
+    // generation. As Java's, it wins over the subscription's own.
     var u = wire.reader(user_data)
     let sticky_owned = read_partitions(u)
     u.skip(partitions_size(u))
-    if owned.len() == 0 {
-      owned = sticky_owned
-    }
+    owned = sticky_owned
     if u.left() >= 4 {
       u.int32()
       generation = u.n
@@ -4703,12 +4757,16 @@ fn assign(protocol: String, members: List[MemberSub], counts: Map[String, Int]) 
     return target
   }
 
-  // Withhold partitions another member still owns.
+  // Withhold partitions another member still owns (the newest
+  // generation's claim, when two members claim one).
   var owner: Map[String, String] = {}
-  for m in sorted {
+  for m in by_generation(sorted) {
     for tp in m.owned {
       for p in tp.partitions {
-        owner["{tp.topic}/{p}"] = m.id
+        let key = "{tp.topic}/{p}"
+        if not owner.has(key) {
+          owner[key] = m.id
+        }
       }
     }
   }
@@ -4888,7 +4946,7 @@ private fn by_generation(members: List[MemberSub]) -> List[MemberSub] {
 
 // Texts in byte order (insertion sort: lists of members and topics are
 // short).
-fn sorted_texts(xs: List[String]) -> List[String] {
+private fn sorted_texts(xs: List[String]) -> List[String] {
   var out: List[String] = []
   for x in xs {
     var placed: List[String] = []
@@ -4909,7 +4967,7 @@ fn sorted_texts(xs: List[String]) -> List[String] {
 }
 
 // Whether `a` comes before `b`, byte by byte.
-fn before(a: String, b: String) -> Bool {
+private fn before(a: String, b: String) -> Bool {
   let n = if a.len() < b.len() { a.len() } else { b.len() }
   for i in 0..n {
     let x = a.byte(i)

@@ -1,0 +1,293 @@
+/*
+  Record batches without a broker: what encode_batch writes, and what
+  decode_batches makes of whole, cut, damaged, compressed, transactional
+  and old-format (magic 0 and 1) data. Brokers send all of these; the
+  tests build each one byte by byte.
+*/
+
+import gzip
+import kafka
+import wire
+
+fn bytes(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? "".to_bytes()
+}
+
+fn list_of(b: Bytes) -> List[Int] {
+  var out: List[Int] = []
+  for i in 0..b.len() {
+    out.push(b.byte(i))
+  }
+  out
+}
+
+// `b` with `size` bytes at `at` replaced by `value`, big-endian.
+fn patch(b: Bytes, at: Int, size: Int, value: Int) -> Bytes {
+  var xs = list_of(b)
+  for i in 0..size {
+    xs[at + i] = (value >> (8 * (size - 1 - i))) & 255
+  }
+  bytes(xs)
+}
+
+// The batch's CRC written again, after a patch.
+fn recrc(b: Bytes) -> Bytes {
+  patch(b, 17, 4, wire.crc32c(b, 21, b.len()))
+}
+
+// A batch at `base`, from `producer`, with these attributes.
+fn batch_at(values: List[String], base: Int, producer: Int, attributes: Int) -> Bytes! {
+  var records: List[kafka.Record] = []
+  for v in values {
+    records.push(kafka.record("deliveries", "", v).at(1_700_000_000_000))
+  }
+  let b = kafka.encode_batch(records, kafka.Idempotence(producer, 0, 0), "none", 0, 0)?
+  recrc(patch(patch(patch(b, 0, 8, base), 43, 8, producer), 21, 2, attributes))
+}
+
+fn texts(records: List[kafka.Record]) -> String {
+  var out: List[String] = []
+  for r in records {
+    out.push("{r.offset}:{r.text()}")
+  }
+  out.join(" ")
+}
+
+fn message(r: kafka.Batches!) -> String {
+  match r {
+    ok(_b) -> "ok"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ v2 batches
+
+fn test_records_come_back_as_they_went() -> ! {
+  let records = [
+    kafka.record("deliveries", "montreal", "colis 1").at(1_700_000_000_500).with_header("city", "Montréal").with_header_bytes("empty", none),
+    kafka.record_bytes("deliveries", none, none).at(1_700_000_000_000),
+    kafka.record("deliveries", "laval", "colis 3"),
+  ]
+  let b = kafka.encode_batch(records, kafka.Idempotence(), "none", 0, 1_700_000_001_000)?
+  let got = kafka.decode_batches("deliveries", 2, b, 0, [], true)?
+  assert_eq(got.records.len(), 3)
+  assert_eq(got.next, 3)
+  assert_eq(got.too_big, false)
+
+  let first = got.records[0]
+  assert_eq(first.key_text(), "montreal")
+  assert_eq(first.text(), "colis 1")
+  assert_eq(first.partition, 2)
+  assert_eq(first.offset, 0)
+  assert_eq(first.timestamp, 1_700_000_000_500)
+  assert_eq((first.header("city") ?? "".to_bytes()).to_string() ?? "", "Montréal")
+  match first.header("empty") {
+    some(_v) -> assert(false, "a null header came back with a value")
+    none -> {}
+  }
+  match first.header("missing") {
+    some(_v) -> assert(false, "a missing header was found")
+    none -> {}
+  }
+
+  let second = got.records[1]
+  assert_eq(second.key_text(), "")
+  assert_eq(second.text(), "")
+  assert_eq(second.timestamp, 1_700_000_000_000)
+
+  // No time of its own: the time the batch was made.
+  assert_eq(got.records[2].timestamp, 1_700_000_001_000)
+  assert_eq(got.records[2].offset, 2)
+}
+
+fn test_a_batch_s_header_says_who_wrote_it() -> ! {
+  let b = kafka.encode_batch([kafka.record("deliveries", "", "x")], kafka.Idempotence(42, 3, 17), "none", 0, 5)?
+  var r = wire.reader(b)
+  r.skip(16)
+  r.int8()
+  assert_eq(r.n, 2)
+  r.skip(26)
+  r.int64()
+  assert_eq(r.n, 42)
+  r.int16()
+  assert_eq(r.n, 3)
+  r.int32()
+  assert_eq(r.n, 17)
+}
+
+fn test_records_before_the_offset_asked_are_skipped() -> ! {
+  let b = batch_at(["a", "b", "c"], 100, -1, 0)?
+  let got = kafka.decode_batches("deliveries", 0, b, 101, [], true)?
+  assert_eq(texts(got.records), "101:b 102:c")
+  assert_eq(got.next, 103)
+}
+
+fn test_a_damaged_batch_is_refused() -> ! {
+  let b = batch_at(["a"], 0, -1, 0)?
+  let damaged = patch(b, b.len() - 1, 1, b.byte(b.len() - 1) ^ 1)
+  assert(message(kafka.decode_batches("deliveries", 0, damaged, 0, [], true)).contains("CRC doesn't match"))
+
+  // A record whose length is wrong (the CRC not checked).
+  let wrong = patch(b, 61, 1, 40)
+  assert(message(kafka.decode_batches("deliveries", 0, wrong, 0, [], false)).contains("a record that can't be read"))
+
+  // A header too short for what it says.
+  let short = patch(b.slice(0, 30), 8, 4, 18)
+  assert(message(kafka.decode_batches("deliveries", 0, short, 0, [], false)).contains("header cut short"))
+
+  // Sizes and offsets that can't be.
+  assert(message(kafka.decode_batches("deliveries", 0, patch(b, 8, 4, -5), 0, [], true)).contains("a batch of -5 bytes"))
+  assert(message(kafka.decode_batches("deliveries", 0, patch(b, 0, 8, -9), 0, [], true)).contains("a batch at offset -9"))
+}
+
+fn test_a_batch_cut_short_waits_for_the_next_fetch() -> ! {
+  let one = batch_at(["a", "b"], 0, -1, 0)?
+  let two = batch_at(["c"], 2, -1, 0)?
+  let both = one + two
+  let cut = both.slice(0, one.len() + 20)
+  let got = kafka.decode_batches("deliveries", 0, cut, 0, [], true)?
+  assert_eq(texts(got.records), "0:a 1:b")
+  assert_eq(got.next, 2)
+  assert_eq(got.too_big, false)
+
+  // Not even one whole batch: the fetch needs more room.
+  let alone = kafka.decode_batches("deliveries", 0, one.slice(0, 30), 0, [], true)?
+  assert_eq(alone.records.len(), 0)
+  assert(alone.too_big)
+
+  // Less than a batch's first bytes: nothing, quietly.
+  let tiny = kafka.decode_batches("deliveries", 0, one.slice(0, 10), 0, [], true)?
+  assert_eq(tiny.records.len(), 0)
+  assert_eq(tiny.too_big, false)
+}
+
+fn test_log_append_time_replaces_the_records_times() -> ! {
+  let b = batch_at(["a"], 0, -1, 8)?
+  let stamped = recrc(patch(b, 35, 8, 1_800_000_000_000))
+  let got = kafka.decode_batches("deliveries", 0, stamped, 0, [], true)?
+  assert_eq(got.records[0].timestamp, 1_800_000_000_000)
+}
+
+fn test_aborted_transactions_and_markers_are_skipped() -> ! {
+  // Producer 7 writes two records and aborts; then writes one and
+  // commits. Producer 8 writes outside any transaction.
+  let aborted = batch_at(["lost-1", "lost-2"], 0, 7, 16)?
+  let abort_marker = batch_at(["marker"], 2, 7, 48)?
+  let kept = batch_at(["kept"], 3, 7, 16)?
+  let commit_marker = batch_at(["marker"], 4, 7, 48)?
+  let plain = batch_at(["plain"], 5, 8, 0)?
+  let data = aborted + abort_marker + kept + commit_marker + plain
+
+  let read = kafka.decode_batches("deliveries", 0, data, 0, [kafka.Aborted(7, 0)], true)?
+  assert_eq(texts(read.records), "3:kept 5:plain")
+  assert_eq(read.next, 6)
+
+  // read_uncommitted: no aborted list, only markers skipped.
+  let all = kafka.decode_batches("deliveries", 0, data, 0, [], true)?
+  assert_eq(texts(all.records), "0:lost-1 1:lost-2 3:kept 5:plain")
+
+  // A batch of markers only still moves the position on.
+  let markers = kafka.decode_batches("deliveries", 0, abort_marker, 0, [], true)?
+  assert_eq(markers.records.len(), 0)
+  assert_eq(markers.next, 3)
+}
+
+// ================================================================ compression
+
+fn test_gzip_batches_round_trip() -> ! {
+  let records = [kafka.record("deliveries", "quebec", "colis 9"), kafka.record("deliveries", "levis", "colis 10")]
+  for level in [0, 9] {
+    let b = kafka.encode_batch(records, kafka.Idempotence(), "gzip", level, 1)?
+    assert_eq(b.int16_be(21) & 7, 1)
+    let got = kafka.decode_batches("deliveries", 0, b, 0, [], true)?
+    assert_eq(texts(got.records), "0:colis 9 1:colis 10")
+  }
+}
+
+fn test_unknown_codecs_are_refused() -> ! {
+  let refused = kafka.compress("brotli", 0, "x".to_bytes()) catch Invalid {
+    "".to_bytes()
+  }
+  assert_eq(refused.len(), 0)
+  let unread = kafka.decompress("brotli", "x".to_bytes()) catch Invalid {
+    "".to_bytes()
+  }
+  assert_eq(unread.len(), 0)
+}
+
+// ================================================================ old message sets (magic 0 and 1)
+
+// One old message: offset, size, CRC (not checked), magic, attributes,
+// [timestamp,] key, value.
+fn old_message(offset: Int, magic: Int, attributes: Int, time: Int, key: String, value: Bytes) -> Bytes {
+  var body = wire.writer()
+  body.int32(0)
+  body.int8(magic)
+  body.int8(attributes)
+  if magic == 1 {
+    body.int64(time)
+  }
+  if key == "" {
+    body.int32(-1)
+  } else {
+    body.bytes32(key.to_bytes())
+  }
+  body.bytes32(value)
+  let inner = body.done()
+  var w = wire.writer()
+  w.int64(offset)
+  w.bytes32(inner)
+  w.done()
+}
+
+fn test_magic_0_and_1_messages_are_read() -> ! {
+  let data = old_message(10, 0, 0, 0, "montreal", "v0".to_bytes()) + old_message(11, 1, 0, 1_700_000_000_000, "", "v1".to_bytes())
+  let got = kafka.decode_batches("deliveries", 1, data, 0, [], true)?
+  assert_eq(texts(got.records), "10:v0 11:v1")
+  assert_eq(got.records[0].key_text(), "montreal")
+  assert_eq(got.records[0].timestamp, -1)
+  assert_eq(got.records[1].timestamp, 1_700_000_000_000)
+  assert_eq(got.next, 12)
+
+  let later = kafka.decode_batches("deliveries", 1, data, 11, [], true)?
+  assert_eq(texts(later.records), "11:v1")
+}
+
+fn test_compressed_old_messages_are_unwrapped() -> ! {
+  // magic 1: inner offsets are relative; the wrapper holds the last.
+  let inner1 = old_message(0, 1, 0, 5, "", "a".to_bytes()) + old_message(1, 1, 0, 5, "", "b".to_bytes())
+  let wrapped1 = old_message(21, 1, 1, 5, "", gzip.compress(inner1))
+
+  // magic 0: inner offsets are absolute.
+  let inner0 = old_message(30, 0, 0, 0, "", "c".to_bytes()) + old_message(31, 0, 0, 0, "", "d".to_bytes())
+  let wrapped0 = old_message(31, 0, 1, 0, "", gzip.compress(inner0))
+
+  let got = kafka.decode_batches("deliveries", 0, wrapped1 + wrapped0, 21, [], true)?
+  assert_eq(texts(got.records), "21:b 30:c 31:d")
+}
+
+fn test_broken_old_messages() -> ! {
+  // A message too small to be one ends the set.
+  var tiny = wire.writer()
+  tiny.int64(5)
+  tiny.int32(3)
+  tiny.raw(bytes([0, 0, 0]))
+  let none_read = kafka.decode_message_set("deliveries", 0, tiny.done(), 0)?
+  assert_eq(none_read.len(), 0)
+
+  // A key longer than the message.
+  var w = wire.writer()
+  w.int32(0)
+  w.int8(0)
+  w.int8(0)
+  w.int32(1000)
+  w.int32(0)
+  w.int32(0)
+  var m = wire.writer()
+  m.int64(5)
+  m.bytes32(w.done())
+  let refused = kafka.decode_message_set("deliveries", 0, m.done(), 0) catch Invalid {
+    []
+  }
+  assert_eq(refused.len(), 0)
+}

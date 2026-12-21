@@ -1,0 +1,50 @@
+import crypto
+import kafka
+
+let PLAIN = "127.0.0.1:21092"
+
+fn unique(prefix: String) -> String {
+  "{prefix}-{crypto.random_bytes(4).hex()}"
+}
+
+fn test_smoke() -> ! {
+  let c = kafka.connect(kafka.brokers([PLAIN]))?
+  let name = unique("deliveries")
+  kafka.create_topic(c, kafka.topic(name, 3, 1))?
+  let p = c.produce(kafka.record(name, "montreal", "colis 1"))?
+  print("{p.partition} {p.offset}")
+  let cons = kafka.consume_topics(c, [name])?
+  let got = cons.poll()?
+  print("{got.len()} {got[0].text()}")
+  cons.close()
+  c.close()
+}
+
+fn test_tls() -> ! {
+  let c = kafka.connect(kafka.brokers(["localhost:21093"]).trusting("testdata/ca.pem"))?
+  let m = c.metadata([], true)?
+  print("{m.brokers.len()} {m.cluster}")
+  c.close()
+}
+
+fn test_mtls() -> ! {
+  let c = kafka.connect(kafka.brokers(["localhost:21095"]).trusting("testdata/ca.pem").with_cert("testdata/client.pem", "testdata/client.key"))?
+  let m = c.metadata([], true)?
+  print("{m.brokers.len()}")
+  c.close()
+}
+
+fn test_scram256() -> ! {
+  let c = kafka.connect(kafka.brokers(["127.0.0.1:21094"]).with_login(kafka.scram_sha256("depot256", "Poutine-Laval")))?
+  c.close()
+}
+
+fn test_scram512() -> ! {
+  let c = kafka.connect(kafka.brokers(["127.0.0.1:21094"]).with_login(kafka.scram_sha512("depot512", "Bagel-Mile-End")))?
+  c.close()
+}
+
+fn test_plain() -> ! {
+  let c = kafka.connect(kafka.brokers(["127.0.0.1:21094"]).with_login(kafka.plain("depot512", "Bagel-Mile-End")))?
+  c.close()
+}
