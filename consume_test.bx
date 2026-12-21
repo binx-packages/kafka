@@ -127,8 +127,13 @@ fn test_paused_topics_wait() -> ! {
   cons.pause([a])
   assert_eq(read(cons, 4)?.len(), 4)
   assert_eq(cons.poll()?.len(), 0)
+  cons.pause([b])
   cons.resume([a])
   assert_eq(read(cons, 3)?.len(), 3)
+  c.produce(kafka.record(b, "", "later").to_partition(0))?
+  assert_eq(cons.poll()?.len(), 0)
+  cons.resume([b])
+  assert_eq(read(cons, 1)?.join(","), "later")
   cons.close()
   c.close()
 }

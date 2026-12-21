@@ -180,7 +180,7 @@ fn test_aborted_transactions_and_markers_are_skipped() -> ! {
   let plain = batch_at(["plain"], 5, 8, 0)?
   let data = aborted + abort_marker + kept + commit_marker + plain
 
-  let read = kafka.decode_batches("deliveries", 0, data, 0, [kafka.Aborted(7, 0)], true)?
+  let read = kafka.decode_batches("deliveries", 0, data, 0, [kafka.Aborted(9, 100), kafka.Aborted(7, 0)], true)?
   assert_eq(texts(read.records), "3:kept 5:plain")
   assert_eq(read.next, 6)
 
@@ -320,4 +320,9 @@ fn test_broken_old_messages() -> ! {
     []
   }
   assert_eq(refused.len(), 0)
+}
+
+fn test_parts_are_joined_two_by_two() {
+  assert_eq(kafka.join([]).len(), 0)
+  assert_eq(kafka.join(["a".to_bytes(), "b".to_bytes(), "c".to_bytes()]).to_string() ?? "", "abc")
 }

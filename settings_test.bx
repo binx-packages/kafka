@@ -281,7 +281,7 @@ fn test_retriable_codes_are_kafka_s() {
   assert(not kafka.retriable(-1))
 }
 
-fn test_each_code_fails_with_the_kind_that_fits() {
+fn test_each_code_fails_with_the_kind_that_fits() -> ! {
   assert_eq(kind_of(6), "Unavailable+retry")
   assert_eq(kind_of(3), "NotFound+retry")
   assert_eq(kind_of(36), "Conflict")
@@ -307,6 +307,12 @@ fn test_each_code_fails_with_the_kind_that_fits() {
   assert_eq(kind_of(87), "Invalid")
   assert_eq(kind_of(-1), "Failed")
   assert_eq(kind_of(45), "Failed")
+  assert_eq(kind_of(0), "none")
+  assert_eq(kafka.produced_failure(0, "x")?.offset, -1)
+  match kafka.error_of(0, "x") {
+    some(_e) -> assert(false, "code 0 failed")
+    none -> {}
+  }
 }
 
 fn test_a_failure_carries_its_code_and_name() {

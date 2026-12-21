@@ -521,9 +521,13 @@ fn retriable(code: Int) -> Bool {
   A failure for an error code, of the kind that fits: retriable ones are
   Unavailable (with "retry": "yes"), a missing topic NotFound, an existing
   one Conflict, refusals Forbidden or Unauthorized, wrong requests
-  Invalid. Every one carries the code and its name in its fields.
+  Invalid. Every one carries the code and its name in its fields. Code 0
+  (NONE) is no failure.
 */
 fn failure(code: Int, what: String) -> ! {
+  if code == 0 {
+    return
+  }
   let name = code_name(code)
   let message = "kafka: {what}: {name}"
   let fields = {"code": "{code}", "name": name}
@@ -870,9 +874,10 @@ private fn exchange_or_send(link: Link, api: Int, version: Int, serial: Int, cli
   if not no_answer {
     return exchange(link, api, version, serial, client, body, timeout_ms)
   }
-  if not link.send(frame_request(api, version, serial, client, body)) {
-    return Unavailable("kafka: the connection closed", {"retry": "yes"})
-  }
+  // With acks 0 nothing says a record arrived: a write lost to a closed
+  // connection is as unknown as one the broker dropped. The next request
+  // finds the connection closed.
+  let _sent = link.send(frame_request(api, version, serial, client, body))
   "".to_bytes()
 }
 
@@ -883,10 +888,9 @@ private fn exchange_or_send(link: Link, api: Int, version: Int, serial: Int, cli
 */
 private fn exchange(link: Link, api: Int, version: Int, serial: Int, client: String, body: Bytes, timeout_ms: Int) -> Bytes! {
   let flexible = is_flexible(api, version)
-  if not link.send(frame_request(api, version, serial, client, body)) {
-    return Unavailable("kafka: the connection closed", {"retry": "yes"})
-  }
 
+  // A write that fails shows as the read after it: the connection closed.
+  let _sent = link.send(frame_request(api, version, serial, client, body))
   let frame = read_frame(link, timeout_ms)
   var r = wire.reader(frame)
   r.int32()
@@ -3451,7 +3455,11 @@ private fn fetch_from(c: Client, leader: Int, positions: List[Position], max_wai
       r.tags(flexible)
       check_read(r, "Fetch")?
 
+      // A partition this fetch didn't ask for is no business of it.
       let from = position_of(positions, name, index)
+      if from < 0 {
+        continue
+      }
       if error != 0 {
         out.push(Fetched(name, index, error, high, [], from, false))
         continue
@@ -3471,7 +3479,7 @@ private fn position_of(positions: List[Position], name: String, index: Int) -> I
       return p.offset
     }
   }
-  0
+  -1
 }
 
 private fn fetch_body(s: Settings, positions: List[Position], max_wait_ms: Int, v: Int) -> Bytes {
