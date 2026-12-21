@@ -1,4 +1,9 @@
 {
   "name": "kafka",
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "dependencies": {
+    "lz4": "../lz4",
+    "snappy": "../snappy",
+    "zstd": "../zstd"
+  }
 }

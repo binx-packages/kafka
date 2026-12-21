@@ -94,10 +94,12 @@ case "$plain_image" in
 esac
 wait_for docker exec binx-kafka-secure rpk cluster health --exit-when-healthy -X admin.hosts=127.0.0.1:9644 -X brokers=127.0.0.1:21093 -X tls.enabled=true -X tls.ca=/certs/ca.pem
 # Every test makes topics of its own: more partitions than Redpanda allows
-# in 512 MB by default.
+# in 512 MB by default, and each would reserve 32 MB of disk.
 limits() {
-  docker exec "$1" rpk cluster config set topic_memory_per_partition 10000 -X admin.hosts=127.0.0.1:9644
-  docker exec "$1" rpk cluster config set topic_partitions_per_shard 50000 -X admin.hosts=127.0.0.1:9644
+  for setting in topic_memory_per_partition=10000 topic_partitions_per_shard=50000 \
+    segment_fallocation_step=65536 log_segment_size=1048576; do
+    docker exec "$1" rpk cluster config set "${setting%%=*}" "${setting#*=}" -X admin.hosts=127.0.0.1:9644 || return 1
+  done
 }
 case "$plain_image" in
   apache/kafka*) ;;

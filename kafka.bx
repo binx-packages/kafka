@@ -32,11 +32,14 @@ import base64
 import crypto
 import env
 import gzip
+import lz4
 import math
 import net
+import snappy
 import time
 import tls
 import wire
+import zstd
 
 // ================================================================ settings
 
@@ -2585,7 +2588,7 @@ private fn decode_message_set(topic: String, partition: Int, b: Bytes, from: Int
     }
     let codec = attributes & 7
     if codec != 0 {
-      let inner = decompress(codec_name(codec), value ?? "".to_bytes())?
+      let inner = decompress_old(codec_name(codec), magic, value ?? "".to_bytes())?
       // Every inner message, then filtered once its offset is known.
       let nested = decode_message_set(topic, partition, inner, -1)?
 
@@ -2638,6 +2641,12 @@ private fn without_producer(xs: List[Aborted], producer: Int) -> List[Aborted] {
 
 // ================================================================ compression
 
+/*
+  A batch's records compressed, as Kafka's clients do: gzip, snappy (raw
+  blocks, as franz-go and Sarama write them), lz4 (frames, KIP-57) or
+  zstd. `level` 0 is the codec's default; otherwise gzip takes 1-9, lz4
+  3-12 (HC), zstd 1-22; snappy has none.
+*/
 fn compress(codec: String, level: Int, data: Bytes) -> Bytes! {
   match codec {
     "gzip" -> {
@@ -2646,15 +2655,32 @@ fn compress(codec: String, level: Int, data: Bytes) -> Bytes! {
       }
       gzip.compress(data)
     }
-    _ -> Invalid("kafka: {codec} compression isn't available yet")
+    "snappy" -> snappy.compress(data)
+    "lz4" -> if level > 0 { lz4.compress_level(data, level) } else { lz4.compress(data) }
+    "zstd" -> if level > 0 { zstd.compress_level(data, level) } else { zstd.compress(data) }
+    _ -> Invalid("kafka: {codec} isn't a compression Kafka knows")
   }
 }
 
+// Records back from any of Kafka's codecs (snappy: raw blocks or the
+// Java client's xerial framing).
 fn decompress(codec: String, data: Bytes) -> Bytes! {
   match codec {
     "gzip" -> gzip.decompress(data)
-    _ -> Invalid("kafka: records compressed with {codec}, which isn't available yet")
+    "snappy" -> snappy.decompress(data)
+    "lz4" -> lz4.decompress(data)
+    "zstd" -> zstd.decompress(data)
+    _ -> Invalid("kafka: records compressed with {codec}, which Kafka doesn't know")
   }
+}
+
+// Old message sets: magic 0's lz4 frames carry the header checksum Kafka
+// wrote before KIP-57.
+private fn decompress_old(codec: String, magic: Int, data: Bytes) -> Bytes! {
+  if codec == "lz4" and magic == 0 {
+    return lz4.decompress_with(data, lz4.Options(kafka_v0: true))
+  }
+  decompress(codec, data)
 }
 
 // ================================================================ the producer

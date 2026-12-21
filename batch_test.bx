@@ -7,6 +7,8 @@
 
 import gzip
 import kafka
+import lz4
+import snappy
 import wire
 
 fn bytes(xs: List[Int]) -> Bytes {
@@ -194,14 +196,42 @@ fn test_aborted_transactions_and_markers_are_skipped() -> ! {
 
 // ================================================================ compression
 
-fn test_gzip_batches_round_trip() -> ! {
-  let records = [kafka.record("deliveries", "quebec", "colis 9"), kafka.record("deliveries", "levis", "colis 10")]
-  for level in [0, 9] {
-    let b = kafka.encode_batch(records, kafka.Idempotence(), "gzip", level, 1)?
-    assert_eq(b.int16_be(21) & 7, 1)
-    let got = kafka.decode_batches("deliveries", 0, b, 0, [], true)?
-    assert_eq(texts(got.records), "0:colis 9 1:colis 10")
+fn test_every_codec_round_trips() -> ! {
+  var records: List[kafka.Record] = []
+  for i in 0..200 {
+    records.push(kafka.record("deliveries", "quebec", "colis {i} de Québec à Lévis"))
   }
+  let codecs = [["gzip", "0"], ["gzip", "9"], ["snappy", "0"], ["lz4", "0"], ["lz4", "9"], ["zstd", "0"], ["zstd", "19"]]
+  for c in codecs {
+    let b = kafka.encode_batch(records, kafka.Idempotence(), c[0], c[1].to_int() ?? 0, 1)?
+    assert_eq(kafka.codec_name(b.int16_be(21) & 7), c[0])
+    let got = kafka.decode_batches("deliveries", 0, b, 0, [], true)?
+    assert_eq(got.records.len(), 200)
+    assert_eq(got.records[199].text(), "colis 199 de Québec à Lévis")
+  }
+}
+
+fn test_snappy_from_the_java_client_is_read() -> ! {
+  // snappy-java's xerial framing, as Kafka's Java producer writes it.
+  let plain = "colis pour Trois-Rivières".to_bytes()
+  assert_eq(kafka.decompress("snappy", snappy.compress_xerial(plain))?.to_string() ?? "", "colis pour Trois-Rivières")
+}
+
+fn test_old_lz4_frames_are_read() -> ! {
+  // Before KIP-57, Kafka's lz4 header checksum covered the magic number
+  // too: message format v0 still carries it.
+  let inner = old_message(0, 0, 0, 0, "", "ancien".to_bytes())
+  let frame = lz4.compress(inner)
+  let at = 6
+  let wrong = (lz4.xxhash32(frame.slice(0, at), 0) >> 8) & 255
+  let old = patch(frame, at, 1, wrong)
+  let refused = lz4.decompress(old) catch Invalid {
+    "".to_bytes()
+  }
+  assert_eq(refused.len(), 0)
+  let wrapped = old_message(0, 0, 3, 0, "", old)
+  let got = kafka.decode_batches("deliveries", 0, wrapped, 0, [], true)?
+  assert_eq(texts(got.records), "0:ancien")
 }
 
 fn test_unknown_codecs_are_refused() -> ! {

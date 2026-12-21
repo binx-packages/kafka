@@ -347,30 +347,37 @@ fn secure() -> kafka.Client! {
   kafka.connect(kafka.brokers(["localhost:21093"]).trusting("testdata/ca.pem"))
 }
 
-fn test_gzip_batches_are_read_by_rpk() -> ! {
-  let c = kafka.connect(kafka.brokers(["localhost:21093"]).trusting("testdata/ca.pem").compress("gzip", 6).linger_ms(10))?
-  let name = make_topic(c, 1)?
-  var records: List[kafka.Record] = []
-  for city in ["montreal", "laval", "quebec"] {
-    records.push(kafka.record(name, city, "colis pour {city}"))
+// Each codec, written here and read by rpk (franz-go inside).
+fn test_compressed_batches_are_read_by_rpk() -> ! {
+  for codec in ["gzip", "snappy", "lz4", "zstd"] {
+    let c = kafka.connect(kafka.brokers(["localhost:21093"]).trusting("testdata/ca.pem").compress(codec, 0).linger_ms(10))?
+    let name = make_topic(c, 1)?
+    var records: List[kafka.Record] = []
+    for city in ["montreal", "laval", "quebec"] {
+      records.push(kafka.record(name, city, "colis pour {city} ({codec})"))
+    }
+    for r in c.produce_all(records) {
+      r?
+    }
+    let out = rpk(["topic", "consume", name, "-n", "3", "-f", "%k=%v\n"], "")?
+    assert(out.contains("laval=colis pour laval ({codec})"), out)
+    assert(out.contains("quebec=colis pour quebec ({codec})"), out)
+    c.close()
   }
-  for r in c.produce_all(records) {
-    r?
-  }
-  let out = rpk(["topic", "consume", name, "-n", "3", "-f", "%k=%v\n"], "")?
-  assert(out.contains("laval=colis pour laval"), out)
-  assert(out.contains("quebec=colis pour quebec"), out)
-  c.close()
 }
 
+// Each codec, written by rpk and read here.
 fn test_what_rpk_writes_is_read() -> ! {
   let c = secure()?
-  let name = make_topic(c, 1)?
-  rpk(["topic", "produce", name, "-k", "levis", "-H", "city:Lévis", "-z", "gzip"], "colis pour Lévis\n")?
-  let got = read_all(c, name, 1)?
+  for codec in ["none", "gzip", "snappy", "lz4", "zstd"] {
+    let name = make_topic(c, 1)?
+    rpk(["topic", "produce", name, "-k", "levis", "-H", "city:Lévis", "-z", codec], "colis pour Lévis\nencore {codec}\n")?
+    let got = read_all(c, name, 2)?
+    assert_eq(got.len(), 2)
+    assert_eq(got[0].key_text(), "levis")
+    assert_eq(got[0].text(), "colis pour Lévis")
+    assert_eq(got[1].text(), "encore {codec}")
+    assert_eq((got[0].header("city") ?? "".to_bytes()).to_string() ?? "", "Lévis")
+  }
   c.close()
-  assert_eq(got.len(), 1)
-  assert_eq(got[0].key_text(), "levis")
-  assert_eq(got[0].text(), "colis pour Lévis")
-  assert_eq((got[0].header("city") ?? "".to_bytes()).to_string() ?? "", "Lévis")
 }
