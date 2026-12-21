@@ -2333,20 +2333,28 @@ fn encode_batch(records: List[Record], p: Idempotence, codec: String, level: Int
     }
   }
 
-  var body = wire.writer()
+  // The records go straight into a list of this function's own: a
+  // Writer's `var fn` copies its list at each call, which made a batch
+  // of 10,000 records take seconds.
+  var body: List[Int] = []
   var delta = 0
   for r in records {
     let t = if r.timestamp > 0 { r.timestamp } else { now }
     let one = encode_record(r, t - base_time, delta)
-    body.varint(one.len())
-    body.raw(one)
+    let size = varint_bytes(one.len())
+    for i in 0..size.len() {
+      body.push(size.byte(i))
+    }
+    for i in 0..one.len() {
+      body.push(one.byte(i))
+    }
     delta += 1
   }
 
   let number = codec_number(codec)
   // A codec Kafka doesn't know (connect refuses them) writes nothing
   // compressed.
-  let raw = body.done()
+  let raw = Bytes.from_list(body) ?? "".to_bytes()
   let packed = if number == 0 { raw } else { compress(codec, level, raw) catch _e { raw } }
 
   // From the attributes to the end: what the CRC covers.
@@ -2367,8 +2375,14 @@ fn encode_batch(records: List[Record], p: Idempotence, codec: String, level: Int
   w.int32(covered.len() + 9)
   w.int32(-1)
   w.int8(2)
-  w.int32(wire.crc32c(covered, 0, covered.len()))
+  w.int32(snappy.crc32c(covered))
   w.raw(covered)
+  w.done()
+}
+
+private fn varint_bytes(n: Int) -> Bytes {
+  var w = wire.writer()
+  w.varint(n)
   w.done()
 }
 
@@ -2500,7 +2514,7 @@ private fn decode_batch(topic: String, partition: Int, b: Bytes, check_crc: Bool
   r.int8()
   r.uint32()
   let crc = r.n
-  if check_crc and wire.crc32c(b, 21, b.len()) != crc {
+  if check_crc and snappy.crc32c(b.slice(21, b.len())) != crc {
     return Invalid("kafka: a damaged batch at offset {base} in {topic}/{partition} (its CRC doesn't match)")
   }
   r.int16()
@@ -2812,7 +2826,10 @@ private fn producer(c: Client) {
             }
 
             let key = "{r.topic}/{partition}"
+            // Taken out of the map while it grows: a batch the map still
+            // shares would be copied whole at every record.
             var b = waiting[key] ?? Batch(topic: r.topic, partition: partition, records: [], replies: [], added: [], started: now)
+            waiting.remove(key)
             // A record without a time gets the time it was given, as
             // Java's, so its result can say it.
             var placed = r
@@ -2958,12 +2975,8 @@ private fn producer(c: Client) {
         }
       }
 
-      for key in waiting.keys() {
-        let b = waiting[key] ?? Batch(topic: "", partition: 0, records: [], replies: [], added: [])
-        let ready = s.linger == 0 or forcing or b.bytes >= s.batch_bytes or after - b.started >= s.linger
-        if b.records.len() == 0 or (flying[key] ?? false) or (again[key] ?? none_batch()).records.len() > 0 or not ready {
-          continue
-        }
+      for key in ready_to_go(waiting, flying, again, leaders, s, forcing, after) {
+        let b = waiting[key] ?? none_batch()
         let parts = split_batch(b, s.batch_bytes)
         var first = parts[0]
         first.pid = pid
@@ -3022,6 +3035,35 @@ type PartitionResult {
   offset: Int
   log_time: Int
   message: String
+}
+
+/*
+  The partitions whose batch can go now: records waiting, none on their
+  way or to retry, and lingered enough; then, as franz-go does, every
+  other batch waiting for the same broker rides along in that request.
+  Apart from the producer's loop because a `continue` keeps the batch it
+  looked at shared until the loop runs again, and the next record added
+  would copy it whole.
+*/
+private fn ready_to_go(waiting: Map[String, Batch], flying: Map[String, Bool], again: Map[String, Batch], leaders: Map[String, Int], s: Settings, forcing: Bool, after: Int) -> List[String] {
+  var can: List[String] = []
+  var going: Map[Int, Bool] = {}
+  for key in waiting.keys() {
+    let b = waiting[key] ?? none_batch()
+    if b.records.len() > 0 and not (flying[key] ?? false) and (again[key] ?? none_batch()).records.len() == 0 {
+      can.push(key)
+      if s.linger == 0 or forcing or b.bytes >= s.batch_bytes or after - b.started >= s.linger {
+        going[leaders[key] ?? -1] = true
+      }
+    }
+  }
+  var out: List[String] = []
+  for key in can {
+    if going.has(leaders[key] ?? -1) {
+      out.push(key)
+    }
+  }
+  out
 }
 
 private fn none_batch() -> Batch {

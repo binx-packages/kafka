@@ -426,9 +426,11 @@ fn reader(b: Bytes) -> Reader {
 
 // CRC-32C (Castagnoli), as record batches carry it.
 fn crc32c(b: Bytes, from: Int, to: Int) -> Int {
+  // The table once: each use of a top-level list makes it again.
+  let t = CRC32C_TABLE
   var c = 4294967295
   for i in from..to {
-    c = CRC32C_TABLE[(c ^ b.byte(i)) & 255] ^ (c >> 8)
+    c = t[(c ^ b.byte(i)) & 255] ^ (c >> 8)
   }
   c ^ 4294967295
 }
