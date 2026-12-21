@@ -114,3 +114,11 @@ if [ "${1:-}" = "--up" ]; then
 fi
 
 binx test --coverage --min 100 --timeout 60 "$@"
+
+# The example program runs too, against the plain broker.
+if [ "$#" -eq 0 ]; then
+  echo "examples/deliveries.bx"
+  out=$(cd examples && KAFKA_BROKERS=127.0.0.1:21092 binx run deliveries.bx 2>&1 | grep -v -e '^settings:' -e '@inline')
+  echo "$out" | sed 's/^/  /'
+  echo "$out" | tail -1 | grep -qx "left to read: 0"
+fi

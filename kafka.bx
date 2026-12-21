@@ -2818,7 +2818,7 @@ private fn producer(c: Client) {
             var placed = r
             placed.partition = partition
             if placed.timestamp <= 0 {
-              placed.timestamp = now
+              placed.timestamp = time.now().unix_ms()
             }
             b.records.push(placed)
             b.replies.push(reply)
@@ -3228,7 +3228,7 @@ private fn send_batches(c: Client, leader: Int, batches: List[Batch]) {
   let s = c.settings
   var encoded: List[Bytes] = []
   for b in batches {
-    encoded.push(encode_batch(b.records, Idempotence(b.pid, b.epoch, b.sequence), s.compression, s.compression_level, time.now_ms()))
+    encoded.push(encode_batch(b.records, Idempotence(b.pid, b.epoch, b.sequence), s.compression, s.compression_level, time.now().unix_ms()))
   }
   let acks = s.acks
   let timeout = s.request_ms

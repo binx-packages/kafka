@@ -61,12 +61,13 @@ fn read_all(c: kafka.Client, name: String, expected: Int) -> List[kafka.Record]!
 fn test_a_record_comes_back_with_where_it_went() -> ! {
   let c = kafka.connect(kafka.brokers([BROKER]))?
   let name = make_topic(c, 3)?
-  let before = time.now_ms()
+  // The time is the wall clock's, in Unix milliseconds.
+  let before = time.now().unix_ms()
   let p = c.produce(kafka.record(name, "montreal", "colis 1"))?
   assert_eq(p.topic, name)
   assert_eq(p.partition, wire.key_partition("montreal".to_bytes(), 3))
   assert_eq(p.offset, 0)
-  assert(p.timestamp >= before - 1_000, "a time of {p.timestamp}")
+  assert(p.timestamp >= before - 1_000 and p.timestamp <= before + 60_000, "a time of {p.timestamp}")
 
   let again = c.produce(kafka.record(name, "montreal", "colis 2"))?
   assert_eq(again.partition, p.partition)

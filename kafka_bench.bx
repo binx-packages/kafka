@@ -1,0 +1,118 @@
+/*
+  Benchmarks: `binx bench` (and `binx bench --unchecked` for the tuned
+  build), against the Redpanda of test.sh on 127.0.0.1:21092 (start it
+  with `./test.sh --up`). Each call connects, moves 20,000 records of 100
+  bytes (2 MB) and closes, as testdata/bench (franz-go) does.
+
+    produce: produce_all, acks all, idempotent, no compression.
+    consume: three partitions read from the start until 20,000 records.
+
+  The `tuned` ones change only settings: a 5 ms linger and room for every
+  record in the buffer when producing; 10 MB a partition per fetch when
+  consuming.
+*/
+
+import kafka
+
+let COUNT = 20_000
+let WRITE_TO = "bench-deliveries"
+let READ_FROM = "bench-dispatch"
+
+// ================================================================ setup
+
+private fn settings() -> kafka.Settings {
+  kafka.brokers(["127.0.0.1:21092"]).client_id("bench")
+}
+
+// 100 bytes: a parcel leaving a Montreal depot.
+private fn parcels() -> List[kafka.Record] {
+  var out: List[kafka.Record] = []
+  for i in 0..COUNT {
+    let value = "colis {i + 1_000_000} Montreal->Quebec H2X-1Y4 G1R-4P5 poids 2.4kg livraison 2026-12-21T08:00 ok"
+    out.push(kafka.record(WRITE_TO, "", value))
+  }
+  out
+}
+
+// The topic to read, filled once.
+private fn ready(c: kafka.Client) -> ! {
+  kafka.create_topic(c, kafka.topic(READ_FROM, 3, 1)) catch Conflict {}
+  var have = 0
+  for o in kafka.end_offsets(c, [READ_FROM])? {
+    have += o.offset
+  }
+  if have >= COUNT {
+    return
+  }
+  var records: List[kafka.Record] = []
+  for r in parcels() {
+    records.push(kafka.record(READ_FROM, "", r.text()))
+  }
+  for p in c.produce_all(records) {
+    p?
+  }
+}
+
+// ================================================================ produce
+
+private fn produce(s: kafka.Settings) -> Int {
+  let c = kafka.connect(s) catch {
+    return -1
+  }
+  kafka.create_topic(c, kafka.topic(WRITE_TO, 3, 1)) catch {}
+  var good = 0
+  for p in c.produce_all(parcels()) {
+    match p {
+      ok(_r) -> good += 1
+      err(_e) -> {}
+    }
+  }
+  c.close()
+  good
+}
+
+fn bench_produce_20k() -> Int {
+  produce(settings())
+}
+
+fn bench_produce_20k_tuned() -> Int {
+  produce(settings().linger_ms(5).max_buffered_records(COUNT * 2))
+}
+
+// Making the records alone, to subtract.
+fn bench_make_20k_records() -> Int {
+  parcels().len()
+}
+
+// ================================================================ consume
+
+private fn consume(s: kafka.Settings) -> Int {
+  let c = kafka.connect(s) catch {
+    return -1
+  }
+  ready(c) catch {
+    return -1
+  }
+  let starts = [kafka.Start(READ_FROM, 0, kafka.START), kafka.Start(READ_FROM, 1, kafka.START), kafka.Start(READ_FROM, 2, kafka.START)]
+  let cons = kafka.consume_partitions(c, starts) catch {
+    return -1
+  }
+  var read = 0
+  while read < COUNT {
+    let got = cons.poll() catch {
+      return -1
+    }
+    read += got.len()
+  }
+  cons.close()
+  c.close()
+  read
+}
+
+fn bench_consume_20k() -> Int {
+  consume(settings())
+}
+
+fn bench_consume_20k_tuned() -> Int {
+  consume(settings().fetch(5_000, 1, 50_000_000, 10_000_000))
+}

@@ -167,7 +167,7 @@ fn test_offsets_follow_what_is_written() -> ! {
   let c = client()?
   let name = unique("deliveries")
   kafka.create_topic(c, kafka.topic(name, 2, 1))?
-  let before = time.now_ms()
+  let before = time.now().unix_ms()
   for i in 0..5 {
     c.produce(kafka.record(name, "", "colis {i}").to_partition(0))?
   }
@@ -188,7 +188,7 @@ fn test_offsets_follow_what_is_written() -> ! {
       assert_eq(o.offset, 0)
     }
   }
-  let future = kafka.offsets_after(c, [name], time.now_ms() + 3_600_000)?
+  let future = kafka.offsets_after(c, [name], time.now().unix_ms() + 3_600_000)?
   for o in future {
     assert_eq(o.offset, -1)
   }

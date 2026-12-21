@@ -1,3 +1,6 @@
 .binx/
 binx.lock
 *.profraw
+/.compiler/
+/testdata/bench/bench
+/testdata/bench/kafkabench

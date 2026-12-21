@@ -1,0 +1,37 @@
+# Every push and pull request runs the package's tests against real
+# brokers, with 100% coverage required (test.sh): Redpanda, then Apache
+# Kafka (KRaft, one node) as the plain broker. TLS, mTLS and SASL run on
+# Redpanda in both. Once a week too, so a new release of a broker or of
+# BinX that breaks something shows up even when nothing here changed.
+# Ubuntu only: GitHub's macOS runners have no Docker.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 6 * * 1"
+
+jobs:
+  kafka:
+    name: ${{ matrix.broker }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        broker: ["redpandadata/redpanda:v26.1.20", "apache/kafka:4.1.1"]
+    steps:
+      - uses: actions/checkout@v7
+
+      # BinX from its source, until it has releases to install.
+      - uses: actions/checkout@v7
+        with:
+          repository: binx-lang/compiler
+          path: .compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo build --release --manifest-path .compiler/Cargo.toml
+      - run: echo "$PWD/.compiler/target/release" >> "$GITHUB_PATH"
+
+      - run: KAFKA_IMAGE=${{ matrix.broker }} ./test.sh

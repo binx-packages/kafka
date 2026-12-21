@@ -1,0 +1,51 @@
+/*
+  Deliveries between Montreal and Quebec City: a depot writes them, a
+  dispatch group reads them. The brokers come from KAFKA_BROKERS (and the
+  other KAFKA_ variables, see the README).
+
+    KAFKA_BROKERS=127.0.0.1:21092 binx run deliveries.bx
+*/
+
+import kafka
+import time
+
+fn main() -> ! {
+  let client = kafka.connect(kafka.from_env()?.client_id("depot-montreal"))?
+  let name = "deliveries-{time.now().unix_ms()}"
+
+  // A topic of 3 partitions, records kept for a week.
+  kafka.create_topic(client, kafka.topic(name, 3, 1).with_config("retention.ms", "604800000"))?
+
+  // Records with the same key go to the same partition, in order.
+  let cities = ["Montreal", "Quebec", "Laval", "Gatineau", "Sherbrooke", "Trois-Rivieres"]
+  var records: List[kafka.Record] = []
+  for i in 0..cities.len() {
+    let r = kafka.record(name, cities[i], "\{\"parcel\": {i}, \"to\": \"{cities[i]}\"}")
+    records.push(r.with_header("depot", "montreal-est"))
+  }
+  for p in client.produce_all(records) {
+    let done = p?
+    print("written to {done.topic}/{done.partition} at {done.offset}")
+  }
+
+  // A dispatch group reads them all, then commits.
+  let dispatch = kafka.join_group(client, "dispatch-{name}", [name])?
+  var read = 0
+  while read < cities.len() {
+    for r in dispatch.poll()? {
+      let depot = (r.header("depot") ?? "".to_bytes()).to_string() ?? ""
+      print("{r.key_text()} from {depot}: {r.text()}")
+      read += 1
+    }
+  }
+  dispatch.commit()?
+
+  var behind = 0
+  for o in kafka.group_lag(client, "dispatch-{name}")? {
+    behind += o.lag
+  }
+  dispatch.close()
+  kafka.delete_topics(client, [name], 10_000)?
+  client.close()
+  print("left to read: {behind}")
+}
