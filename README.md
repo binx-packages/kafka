@@ -362,13 +362,15 @@ match client.produce(r) {
 
 | 20,000 records | BinX default | BinX tuned | franz-go default | franz-go tuned |
 |---|---|---|---|---|
-| produce (acks all, idempotent) | 85 | 60 | 26 | 19 |
-| consume (3 partitions, from the start) | 23 | 24 | 11 | 11 |
+| produce (acks all, idempotent) | 26 | 25 to 33 | 23 | 16 |
+| consume (3 partitions, from the start) | 7.4 | 7.1 | 7.2 | 7.4 |
+
+Medians of 5 interleaved runs of 20 calls each (December 2026). BinX's tuned produce swings between about 24 and 33 ms from run to run, and so does its default, with the machine's load: `produce_all` never lingers, so the tuned settings only change the build.
 
 - **Default**: `binx bench`, and both clients with their default settings.
 - **Tuned**: BinX built with `--unchecked` (no overflow or bounds checks: `binx bench --unchecked`). The produce settings are `linger_ms(5)` and `max_buffered_records(40000)` (franz-go: `ProducerLinger(5ms)`, `MaxBufferedRecords(40000)`); the consume setting is a 10 MB `partition_bytes` (franz-go: `FetchMaxPartitionBytes(10MB)`).
 
-BinX is 2 to 3 times slower than franz-go here: the time goes into building each record's bytes, which BinX does one byte at a time.
+Consuming ties franz-go. Producing is within 10% of franz-go's default and about 1.5 times its tuned run: of BinX's 12 ms of CPU a call, half goes to allocating, copying and freeing (records copied into the producer, batches into the encoders, `List[Int]` turned into `Bytes`), and 1 ms to the CRC32C, computed a byte at a time where Go uses the CPU's CRC instruction.
 
 ## Compatibility
 
