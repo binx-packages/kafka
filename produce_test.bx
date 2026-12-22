@@ -177,7 +177,42 @@ fn test_sticky_moves_on_when_a_batch_fills() -> ! {
   c.close()
 }
 
+fn test_sticky_moves_on_after_sticky_bytes() -> ! {
+  // 64 records of about 100 bytes, 1 kB a partition: they spread out,
+  // though every batch has room for them all.
+  let c = kafka.connect(kafka.brokers([BROKER]).sticky_after_bytes(1_000))?
+  let name = make_topic(c, 3)?
+  var records: List[kafka.Record] = []
+  for i in 0..64 {
+    records.push(kafka.record(name, "", "colis {i + 1_000} Montreal->Quebec H2X-1Y4 G1R-4P5 poids 2.4kg livraison 2026-12-21"))
+  }
+  var counts = [0, 0, 0]
+  for r in c.produce_all(records) {
+    let p = r?
+    counts[p.partition] = counts[p.partition] + 1
+  }
+  assert(counts[0] > 0 and counts[1] > 0 and counts[2] > 0, "{counts[0]} {counts[1]} {counts[2]}")
+  c.close()
+}
+
 // ================================================================ many records
+
+fn test_produce_all_to_several_topics() -> ! {
+  let c = kafka.connect(kafka.brokers([BROKER]))?
+  let montreal = make_topic(c, 2)?
+  let quebec = make_topic(c, 2)?
+  var records: List[kafka.Record] = []
+  for i in 0..40 {
+    records.push(kafka.record(if i % 2 == 0 { montreal } else { quebec }, "", "colis {i}"))
+  }
+  let results = c.produce_all(records)
+  for i in 0..results.len() {
+    assert_eq(results[i]?.topic, if i % 2 == 0 { montreal } else { quebec })
+  }
+  assert_eq(read_all(c, montreal, 20)?.len(), 20)
+  assert_eq(read_all(c, quebec, 20)?.len(), 20)
+  c.close()
+}
 
 fn test_produce_all_keeps_order_per_partition() -> ! {
   let c = kafka.connect(kafka.brokers([BROKER]))?

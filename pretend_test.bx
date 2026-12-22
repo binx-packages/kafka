@@ -918,6 +918,39 @@ fn test_a_new_producer_id_renumbers_waiting_batches() -> ! {
   c.close()
 }
 
+// A produce_all of one record from a process of its own.
+fn produce_one(c: kafka.Client, value: String, out: Channel[String]) {
+  let results = c.produce_all([kafka.record("deliveries", "", value).to_partition(0)])
+  out.send(produced(results[0]))
+}
+
+/*
+  Two produce_all calls whose records wait in the same batch, behind a
+  batch whose answer is held back: each gets its own results.
+*/
+fn test_produce_all_calls_sharing_a_batch() -> ! {
+  pretend(21140, producing(21140, capped(AT_7), ids, fn(q: Req) -> Reply {
+    if q.nth == 0 {
+      time.sleep(400)
+      return Answer(produce_answer(q, 0, 10, ""))
+    }
+    Answer(produce_answer(q, 0, 20, ""))
+  }))
+  let c = kafka.connect(at(21140))?
+  let out: Channel[String] = channel()
+  spawn produce_one(c, "a", out)
+  time.sleep(150)
+  spawn produce_one(c, "b", out)
+  spawn produce_one(c, "c", out)
+  var got: List[String] = []
+  for _i in 0..3 {
+    got.push(out.receive() ?? "")
+  }
+  assert(kafka.has_text(got, "ok 0@10"), got.join(", "))
+  assert(kafka.has_text(got, "ok 0@20") and kafka.has_text(got, "ok 0@21"), got.join(", "))
+  c.close()
+}
+
 fn test_a_duplicate_is_taken_as_written() -> ! {
   pretend(21138, producing(21138, capped(AT_7), ids, fn(q: Req) -> Reply {
     Answer(produce_answer(q, 46, -1, ""))

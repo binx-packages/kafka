@@ -106,12 +106,13 @@ kafka.oauth_bearer(token)
 | `retry(times, backoff_ms, max_backoff_ms)` | Retries of a request that failed for a reason that passes (a leader moving), the wait doubling between them. | 20, 100, 1000 |
 | `required_acks(n)` | -1: every in-sync replica; 1: the leader; 0: nobody answers. Anything but -1 turns idempotence off. | -1 |
 | `without_idempotence()` | Idempotent writes off: a retried batch can then be written twice. | on |
-| `linger_ms(ms)` | How long a batch waits for more records. 0 sends at once (records still gather while a request is on its way). | 0 |
-| `batch_max_bytes(n)` | The largest batch. | 1000000 |
-| `max_buffered_records(n)` | How many records may wait before `produce` waits too. | 10000 |
+| `linger_ms(ms)` | How long a batch waits for more records (franz-go's default). 0 sends at once (records still gather while a request is on its way). `produce_all` and `flush` don't wait for it. | 10 |
+| `batch_max_bytes(n)` | The largest batch (Kafka's `max.message.bytes`). | 1000012 |
+| `max_buffered_records(n)` | How many records may wait before `produce` waits too. | 50000 |
 | `compress(codec, level)` | `none`, `gzip`, `snappy`, `lz4`, `zstd`, with a level (0: the codec's default). | `none` |
 | `delivery_timeout(ms)` | How long a record may take to be written, retries included. 0: no limit. | 120000 |
 | `partition_by(how)` | `sticky`, `hash` or `round-robin` (see [Producing](#producing)). | `sticky` |
+| `sticky_after_bytes(n)` | Sticky: how many bytes go to one partition before records move to another (franz-go's UniformBytes partitioner). | 65536 |
 | `fetch(max_wait_ms, min_bytes, max_bytes, partition_bytes)` | How long a fetch waits for `min_bytes`, and the most it brings back, in all and per partition. | 5000, 1, 50000000, 1000000 |
 | `only_committed()` | Only records of committed transactions (read-committed). | off |
 | `reset_offset(where)` | Where a partition without a committed offset starts: `start` or `end`. | `start` |
@@ -181,7 +182,7 @@ Records produced at the same time, from any number of processes, share batches. 
 
 - `to_partition(n)` chooses.
 - With a key, the murmur2 hash of the key, as the Java client: the same key always lands in the same partition, whichever client wrote it.
-- Without a key (`sticky`, the default): one partition's batch fills, then the next, as Java and franz-go.
+- Without a key (`sticky`, the default): records go to one partition for 64 KB (`sticky_after_bytes`), or until its batch is full, then to another, as franz-go's UniformBytes partitioner: partitions fill evenly, and a batch rarely spills a record into a request of its own.
 - `partition_by("round-robin")`: one partition after the other, keys ignored. `partition_by("hash")`: as sticky.
 
 `Produced` holds `topic`, `partition`, `offset` and `timestamp` (the broker's, for topics with log-append time). With acks 0 the offset is -1: nobody answers.

@@ -55,11 +55,24 @@ private fn ready(c: kafka.Client) -> ! {
 
 // ================================================================ produce
 
+/*
+  The topic to write to, made at the first call only, as franz-go's side
+  makes it before timing: a named channel remembers it was.
+*/
+private fn made_once(c: kafka.Client) {
+  let made: Channel[Bool] = channel_named("bench-deliveries-made")
+  match made.receive_within(0) {
+    some(_v) -> {}
+    none -> kafka.create_topic(c, kafka.topic(WRITE_TO, 3, 1)) catch {}
+  }
+  made.send(true)
+}
+
 private fn produce(s: kafka.Settings) -> Int {
   let c = kafka.connect(s) catch {
     return -1
   }
-  kafka.create_topic(c, kafka.topic(WRITE_TO, 3, 1)) catch {}
+  made_once(c)
   var good = 0
   for p in c.produce_all(parcels()) {
     match p {
