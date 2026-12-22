@@ -133,6 +133,12 @@ fn test_a_damaged_batch_is_refused() -> ! {
   let wrong = patch(b, 61, 1, 40)
   assert(message(kafka.decode_batches("deliveries", 0, wrong, 0, [], false)).contains("a record that can't be read"))
 
+  // More records than the batch holds, a value longer than what's left.
+  let more = patch(b, 57, 4, 2)
+  assert(message(kafka.decode_batches("deliveries", 0, more, 0, [], false)).contains("a record that can't be read"))
+  let cut = patch(b.slice(0, b.len() - 2), 8, 4, b.len() - 14)
+  assert(message(kafka.decode_batches("deliveries", 0, cut, 0, [], false)).contains("a record that can't be read"))
+
   // A header too short for what it says.
   let short = patch(b.slice(0, 30), 8, 4, 18)
   assert(message(kafka.decode_batches("deliveries", 0, short, 0, [], false)).contains("header cut short"))

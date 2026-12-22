@@ -1675,3 +1675,104 @@ fn test_settings_with_their_synonyms() -> ! {
   assert_eq(configs[0].is_default, true)
   c.close()
 }
+
+// ================================================================ records made by whoever polls
+
+// A Fetch answer for partition 0 of "deliveries" holding `data`.
+fn fetch_holding(data: Bytes) -> Bytes {
+  var w = wire.writer()
+  w.int32(0)
+  w.int16(0)
+  w.int32(0)
+  w.array_len(1, true)
+  w.compact_string("deliveries")
+  w.array_len(1, true)
+  w.int32(0)
+  w.int16(0)
+  w.int64(9)
+  w.int64(9)
+  w.int64(0)
+  w.uvarint(0)
+  w.int32(-1)
+  w.compact_bytes(data)
+  w.tags(true)
+  w.tags(true)
+  w.tags(true)
+  w.done()
+}
+
+// The offset partition 0 is fetched from.
+fn asked_offset(q: Req) -> Int {
+  var r = wire.reader(q.body)
+  r.skip(25)
+  r.array(true)
+  r.compact_string()
+  r.array(true)
+  r.int32()
+  r.int32()
+  r.int64()
+  r.n
+}
+
+// A batch of one record at `base`: when `more`, it says it holds two
+// (its CRC right all the same), so its records can't be read.
+fn batch_holding(base: Int, value: String, more: Bool) -> Bytes {
+  let b = kafka.encode_batch([kafka.record("deliveries", "", value)], kafka.Idempotence(), "none", 0, 1)
+  var xs: List[Int] = []
+  for i in 0..b.len() {
+    xs.push(b.byte(i))
+  }
+  for i in 0..8 {
+    xs[i] = (base >> (8 * (7 - i))) & 255
+  }
+  if more {
+    xs[60] = 2
+    let plain = Bytes.from_list(xs) ?? b
+    let crc = wire.crc32c(plain, 21, plain.len())
+    for i in 0..4 {
+      xs[17 + i] = (crc >> (8 * (3 - i))) & 255
+    }
+  }
+  Bytes.from_list(xs) ?? b
+}
+
+// One magic 1 message at `offset`.
+fn old_holding(offset: Int, value: String) -> Bytes {
+  var body = wire.writer()
+  body.int32(0)
+  body.int8(1)
+  body.int8(0)
+  body.int64(1_700_000_000_000)
+  body.int32(-1)
+  body.bytes32(value.to_bytes())
+  var w = wire.writer()
+  w.int64(offset)
+  w.bytes32(body.done())
+  w.done()
+}
+
+fn test_records_that_cant_be_made_are_fetched_again() -> ! {
+  pretend(21161, coordinator(21161, fn(q: Req) -> Reply {
+    if q.api != 1 {
+      return Usual
+    }
+    let from = asked_offset(q)
+    match q.nth {
+      0 -> Answer(fetch_holding(old_holding(from, "vieux")))
+      1 -> Answer(fetch_holding(batch_holding(from, "brisé", true)))
+      _ -> Answer(fetch_holding(batch_holding(from, "colis {from}", false)))
+    }
+  }))
+  let c = kafka.connect(group_settings(21161))?
+  let cons = kafka.consume_partitions(c, [kafka.Start("deliveries", 0, kafka.START)])?
+
+  // An old message set, made by the fetch.
+  assert_eq(polled(cons.poll()), "vieux")
+
+  // A batch whose CRC is right but whose records can't be read: the
+  // poll fails, and the next reads it again from the same offset.
+  assert(polled(cons.poll()).contains("a record that can't be read"))
+  assert_eq(polled(cons.poll()), "colis 1")
+  cons.close()
+  c.close()
+}

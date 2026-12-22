@@ -234,7 +234,7 @@ while true {
 
 | Method | |
 |---|---|
-| `poll()` | The next records. |
+| `poll()` | The next records. They are made in the process that calls `poll`, from the batches as fetched (their CRCs already checked), so they are never copied between processes; a batch whose records can't be read fails the poll and is fetched again. |
 | `seek(topic, partition, offset)` | Reads a partition from there (`kafka.START`, `kafka.END` or an offset). |
 | `pause(topics)`, `resume(topics)` | Stops fetching these topics, keeping their positions; and starts again. |
 | `assigned()` | The partitions it reads, with their next offsets (`Position`). |

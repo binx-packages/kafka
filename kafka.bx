@@ -2641,6 +2641,11 @@ type Batches {
   // A batch too big for the fetch size: whole, but not one record of it
   // fitted. The fetch needs more room.
   too_big: Bool
+
+  // The leader epoch of the last batch read, and whether an old message
+  // set (magic 0 or 1) was among them.
+  epoch: Int
+  old: Bool
 }
 
 type Aborted {
@@ -2649,7 +2654,19 @@ type Aborted {
 }
 
 fn decode_batches(topic: String, partition: Int, data: Bytes, from: Int, aborted: List[Aborted], check_crc: Bool) -> Batches! {
+  read_batches(topic, partition, data, from, aborted, check_crc, true)
+}
+
+/*
+  The batches, their records made only when `keep` says so: without,
+  a fetcher checks them (headers, CRCs) and learns where the next fetch
+  starts, and the records are made by whoever polled, so they never
+  travel between processes.
+*/
+private fn read_batches(topic: String, partition: Int, data: Bytes, from: Int, aborted: List[Aborted], check_crc: Bool, keep: Bool) -> Batches! {
   var out: List[Record] = []
+  var epoch = -1
+  var old = false
   var at = 0
   var next = from
   var open_aborts = aborted
@@ -2664,25 +2681,23 @@ fn decode_batches(topic: String, partition: Int, data: Bytes, from: Int, aborted
     }
     if at + 12 + size > data.len() {
       // Cut short: the rest comes with the next fetch.
-      if out.len() == 0 and next == from and at == 0 {
-        return Batches(out, next, true)
-      }
-      return Batches(out, next, false)
+      return Batches(records: out, next: next, too_big: out.len() == 0 and next == from and at == 0, epoch: epoch, old: old)
     }
     let whole = data.slice(at, at + 12 + size)
     at += 12 + size
 
     if magic < 2 {
-      let old = decode_message_set(topic, partition, whole, from)?
-      for r in old {
+      old = true
+      for r in decode_message_set(topic, partition, whole, from)? {
         out.push(r)
         next = r.offset + 1
       }
       continue
     }
 
-    let got = decode_batch(topic, partition, whole, check_crc)?
+    let got = decode_batch(topic, partition, whole, check_crc, keep)?
     next = got.last + 1
+    epoch = got.epoch
 
     // Transactions: a producer's aborted records are skipped from its
     // first offset until its abort marker.
@@ -2711,7 +2726,7 @@ fn decode_batches(topic: String, partition: Int, data: Bytes, from: Int, aborted
       return Invalid("kafka: a batch at offset {base} in {topic}/{partition}")
     }
   }
-  Batches(out, next, false)
+  Batches(records: out, next: next, too_big: false, epoch: epoch, old: old)
 }
 
 type Decoded {
@@ -2720,10 +2735,11 @@ type Decoded {
   control: Bool
   transactional: Bool
   producer: Int
+  epoch: Int
 }
 
 // One v2 batch.
-private fn decode_batch(topic: String, partition: Int, b: Bytes, check_crc: Bool) -> Decoded! {
+private fn decode_batch(topic: String, partition: Int, b: Bytes, check_crc: Bool, keep: Bool) -> Decoded! {
   var r = wire.reader(b)
   r.int64()
   let base = r.n
@@ -2758,39 +2774,100 @@ private fn decode_batch(topic: String, partition: Int, b: Bytes, check_crc: Bool
     return Invalid("kafka: a batch header cut short in {topic}/{partition}")
   }
 
+  if not keep {
+    return Decoded([], last, control, transactional, producer, epoch)
+  }
   let packed = b.slice(r.at, b.len())
   let plain = if codec == 0 { packed } else { decompress(codec_name(codec), packed)? }
-  var rr = wire.reader(plain)
+
+  /*
+    The records, read with plain numbers: a Reader's `var fn` copies the
+    reader at every call, which cost more than the reading. Each record
+    is a list of steps, each a signed varint and maybe bytes after it:
+    0 the record's length, 1 the attributes (a byte, skipped), 2 the time
+    delta, 3 the offset delta, 4 the key, 5 the value, 6 the number of
+    headers, then two steps a header (its name, its value).
+  */
+  let end = plain.len()
+  let empty = "".to_bytes()
+  var at = 0
   var out: List[Record] = []
   for _i in 0..count {
-    rr.varint()
-    let length = rr.n
-    let start = rr.at
-    rr.int8()
-    rr.varint()
-    let time_delta = rr.n
-    rr.varint()
-    let offset_delta = rr.n
-    rr.varbytes()
-    let key = rr.odata
-    rr.varbytes()
-    let value = rr.odata
-    rr.varint()
-    let nh = rr.n
+    var start = 0
+    var length = 0
+    var time_delta = 0
+    var offset_delta = 0
+    var key: Bytes? = none
+    var value: Bytes? = none
     var headers: List[Header] = []
-    for _h in 0..nh {
-      rr.varbytes()
-      let hk = rr.data.to_string() ?? ""
-      rr.varbytes()
-      headers.push(Header(hk, rr.odata))
+    var header_key = ""
+    var steps = 7
+    var step = 0
+    var bad = false
+    while step < steps and not bad {
+      if step == 1 {
+        at += 1
+        step += 1
+        continue
+      }
+
+      // A varint: 7 bits a byte, lowest first, then zigzag.
+      var u = 0
+      var shift = 0
+      var more = true
+      while more {
+        if at >= end or shift >= 64 {
+          bad = true
+          more = false
+        } else {
+          let x = plain.byte(at)
+          at += 1
+          u = u | ((x & 127) << shift)
+          shift += 7
+          more = x >= 128
+        }
+      }
+      let n = ((u >> 1) & 9223372036854775807) ^ -(u & 1)
+
+      if step == 0 {
+        length = n
+        start = at
+      } else if step == 2 {
+        time_delta = n
+      } else if step == 3 {
+        offset_delta = n
+      } else if step == 6 {
+        steps = if n > 0 and n <= end - at { 7 + 2 * n } else { 7 }
+      } else {
+        // Bytes: the key, the value, a header's name or value (-1: null).
+        var data: Bytes? = none
+        if n >= 0 {
+          if n > end - at {
+            bad = true
+          } else {
+            data = plain.slice(at, at + n)
+            at += n
+          }
+        }
+        if step == 4 {
+          key = data
+        } else if step == 5 {
+          value = data
+        } else if step % 2 == 1 {
+          header_key = (data ?? empty).to_string() ?? ""
+        } else {
+          headers.push(Header(header_key, data))
+        }
+      }
+      step += 1
     }
-    if rr.bad or rr.at - start != length {
+    if bad or at > end or at - start != length {
       return Invalid("kafka: a record that can't be read in {topic}/{partition} at offset {base + offset_delta}")
     }
     let t = if log_append { max_time } else { base_time + time_delta }
     out.push(Record(topic: topic, key: key, value: value, headers: headers, partition: partition, timestamp: t, offset: base + offset_delta, epoch: epoch))
   }
-  Decoded(out, last, control, transactional, producer)
+  Decoded(out, last, control, transactional, producer, epoch)
 }
 
 /*
@@ -3917,9 +3994,17 @@ type Fetched {
   partition: Int
   error: Int
   high_watermark: Int
+
+  // Records already made (old message sets); the rest are made from
+  // `data` by whoever polled: the batches as fetched, checked, read from
+  // `from` on, without `aborted` transactions.
   records: List[Record]
   next: Int
   too_big: Bool
+  data: Bytes = "".to_bytes()
+  from: Int
+  aborted: List[Aborted] = []
+  epoch: Int = -1
 }
 
 /*
@@ -3986,11 +4071,20 @@ private fn fetch_from(c: Client, leader: Int, positions: List[Position], max_wai
         continue
       }
       if error != 0 {
-        out.push(Fetched(name, index, error, high, [], from, false))
+        out.push(Fetched(topic: name, partition: index, error: error, high_watermark: high, records: [], next: from, too_big: false, from: from))
         continue
       }
-      let batches = decode_batches(name, index, data, from, aborted, true)?
-      out.push(Fetched(name, index, 0, high, batches.records, batches.next, batches.too_big))
+
+      // Checked here (headers, CRCs), so a damaged batch fails the fetch
+      // before positions move; the records are made by whoever polled.
+      // Old message sets are made here.
+      let checked = read_batches(name, index, data, from, aborted, true, false)?
+      if checked.old {
+        let all = decode_batches(name, index, data, from, aborted, false)?
+        out.push(Fetched(topic: name, partition: index, error: 0, high_watermark: high, records: all.records, next: all.next, too_big: all.too_big, from: from, epoch: all.epoch))
+      } else {
+        out.push(Fetched(topic: name, partition: index, error: 0, high_watermark: high, records: [], next: checked.next, too_big: checked.too_big, data: data, from: from, aborted: aborted, epoch: checked.epoch))
+      }
     }
     r.tags(flexible)
   }
@@ -4078,9 +4172,40 @@ type Consumer {
   // The next records: whatever arrived, after waiting up to the fetch's
   // max wait for some. Positions move past what's returned.
   fn poll(self) -> List[Record]! {
-    let reply: Channel[List[Record]!] = channel(1)
+    let reply: Channel[List[Fetched]!] = channel(1)
     self.box.send(PollIt(reply))
-    reply.receive() ?? closed_records()
+    let fetched = reply.receive() ?? closed_fetched()
+
+    // The records are made here, in the process that polled: made in the
+    // consumer, each would be copied on its way.
+    var out: List[Record] = []
+    var failed: Error? = none
+    for f in fetched {
+      for r in f.records {
+        out.push(r)
+      }
+      match decode_batches(f.topic, f.partition, f.data, f.from, f.aborted, false) {
+        ok(b) -> {
+          for r in b.records {
+            out.push(r)
+          }
+        }
+        err(e) -> {
+          // Read again next time, as a batch that fails its CRC is.
+          self.box.send(Rewind(Position(topic: f.topic, partition: f.partition, offset: f.from)))
+          failed = e
+        }
+      }
+    }
+    match failed {
+      some(e) -> {
+        if out.len() == 0 {
+          return e
+        }
+      }
+      none -> {}
+    }
+    out
   }
 
   // Commits the positions of every record `poll` returned (a group).
@@ -4134,7 +4259,10 @@ type Consumer {
 }
 
 enum Want {
-  PollIt(reply: Channel[List[Record]!])
+  PollIt(reply: Channel[List[Fetched]!])
+
+  // A partition whose records couldn't be made: read again from `p`.
+  Rewind(p: Position)
   CommitIt(at: List[Position], reply: Channel[Bool!])
   AssignedTo(reply: Channel[List[Position]])
   SeekTo(p: Position)
@@ -4295,7 +4423,7 @@ private fn consumer(c: Client, box: Channel[Want], start: Membership, first: Lis
             }
             match failure_error {
               some(e) -> {
-                reply.send(carry_records(e))
+                reply.send(carry_fetched(e))
                 continue
               }
               none -> {}
@@ -4304,16 +4432,18 @@ private fn consumer(c: Client, box: Channel[Want], start: Membership, first: Lis
             match poll_once(c, positions, paused, g) {
               ok(round) -> {
                 positions = round.positions
-                for r in round.records {
-                  handed["{r.topic}/{r.partition}"] = Position(topic: r.topic, partition: r.partition, offset: r.offset + 1, epoch: r.epoch)
+                for f in round.fetched {
+                  if f.next > f.from {
+                    handed["{f.topic}/{f.partition}"] = Position(topic: f.topic, partition: f.partition, offset: f.next, epoch: f.epoch)
+                  }
                 }
                 if round.rejoin {
                   g.rejoin = true
                 }
                 g.last_beat = round.last_beat
-                reply.send(round.records)
+                reply.send(round.fetched)
               }
-              err(e) -> reply.send(carry_records(e))
+              err(e) -> reply.send(carry_fetched(e))
             }
           }
           CommitIt(at, reply) -> {
@@ -4331,6 +4461,10 @@ private fn consumer(c: Client, box: Channel[Want], start: Membership, first: Lis
           }
           AssignedTo(reply) -> reply.send(positions.values())
           SeekTo(p) -> positions["{p.topic}/{p.partition}"] = p
+          Rewind(p) -> {
+            positions["{p.topic}/{p.partition}"] = p
+            handed["{p.topic}/{p.partition}"] = p
+          }
           PauseTopics(topics, on) -> {
             for t in topics {
               if on and not has_text(paused, t) {
@@ -4370,7 +4504,7 @@ private fn consumer(c: Client, box: Channel[Want], start: Membership, first: Lis
 private fn closed_consumer(box: Channel[Want]) {
   for want in box {
     match want {
-      PollIt(reply) -> reply.send(closed_records())
+      PollIt(reply) -> reply.send(closed_fetched())
       CommitIt(_at, reply) -> reply.send(closed_bool())
       AssignedTo(reply) -> reply.send([])
       CloseIt(reply) -> reply.send(true)
@@ -4379,11 +4513,11 @@ private fn closed_consumer(box: Channel[Want]) {
   }
 }
 
-private fn closed_records() -> List[Record]! {
+private fn closed_fetched() -> List[Fetched]! {
   return Unavailable("kafka: the consumer is closed")
 }
 
-private fn carry_records(e: Error) -> List[Record]! {
+private fn carry_fetched(e: Error) -> List[Fetched]! {
   return e
 }
 
@@ -4407,7 +4541,7 @@ private fn keep_only(handed: Map[String, Position], positions: Map[String, Posit
 
 // One poll: START/END resolved, then a fetch from every leader at once.
 type Round {
-  records: List[Record]
+  fetched: List[Fetched]
   positions: Map[String, Position]
   rejoin: Bool
   last_beat: Int
@@ -4418,7 +4552,7 @@ private fn poll_once(c: Client, at: Map[String, Position], paused: List[String],
   var positions = resolve_positions(c, at)?
   var membership = g
   var rejoin = false
-  var records: List[Record] = []
+  var records: List[Fetched] = []
 
   let names = topics_of(positions)
   if names.len() == 0 {
@@ -4500,9 +4634,7 @@ private fn poll_once(c: Client, at: Map[String, Position], paused: List[String],
                 failure_seen = error_of(f.error, "fetching {key}")
                 continue
               }
-              for r in f.records {
-                records.push(r)
-              }
+              records.push(f)
               p.offset = f.next
               positions[key] = p
             }
@@ -4539,13 +4671,23 @@ private fn poll_once(c: Client, at: Map[String, Position], paused: List[String],
   }
   match failure_seen {
     some(e) -> {
-      if records.len() == 0 {
+      if not has_records(records) {
         return e
       }
     }
     none -> {}
   }
   Round(records, positions, rejoin or membership.rejoin, membership.last_beat)
+}
+
+// Whether a fetch brought records (or batches to make them from).
+private fn has_records(fetched: List[Fetched]) -> Bool {
+  for f in fetched {
+    if f.records.len() > 0 or f.next > f.from {
+      return true
+    }
+  }
+  false
 }
 
 private fn error_of(code: Int, what: String) -> Error? {
