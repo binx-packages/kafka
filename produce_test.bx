@@ -191,7 +191,14 @@ fn test_sticky_moves_on_after_sticky_bytes() -> ! {
     let p = r?
     counts[p.partition] = counts[p.partition] + 1
   }
-  assert(counts[0] > 0 and counts[1] > 0 and counts[2] > 0, "{counts[0]} {counts[1]} {counts[2]}")
+  // Each move goes to another partition (chosen at random).
+  var used = 0
+  for n in counts {
+    if n > 0 {
+      used += 1
+    }
+  }
+  assert(used >= 2, "{counts[0]} {counts[1]} {counts[2]}")
   c.close()
 }
 

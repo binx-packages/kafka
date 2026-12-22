@@ -74,6 +74,10 @@ type Settings {
   dial_ms: Int = 10_000
   request_ms: Int = 30_000
 
+  // How many requests may be on their way on one connection at once
+  // (Produce: to one broker), as franz-go's 5.
+  in_flight: Int = 5
+
   // How long metadata is trusted before it's asked for again.
   metadata_ms: Int = 300_000
 
@@ -163,6 +167,18 @@ type Settings {
   fn dial_timeout(self, ms: Int) -> Settings {
     var s = self
     s.dial_ms = positive(ms, 10_000)
+    s
+  }
+
+  /*
+    How many requests may be on their way to a broker, on one
+    connection, before the next waits for an answer (5, as franz-go
+    allows with idempotence). A partition still has one batch on its way
+    at a time, so records keep their order through retries.
+  */
+  fn max_in_flight(self, n: Int) -> Settings {
+    var s = self
+    s.in_flight = positive(n, 5)
     s
   }
 
@@ -746,15 +762,31 @@ private fn last_colon(text: String) -> Int {
 
 /*
   A connection process: connects when the first call comes, agrees on
-  versions, logs in, then answers calls one after another. A connection
-  that breaks is dropped; the next call connects again.
+  versions, logs in, then writes requests as they come, without waiting
+  for answers: up to `max_in_flight` are on their way at once. A reader
+  process, one for each link, reads the answers (they come in the order
+  the requests went) and gives each to its caller. A link that breaks
+  is dropped; the next call connects again.
 */
 private fn connection(where_to: Address, s: Settings, calls: Channel[Call]) {
   var link: Link? = none
   var versions: Map[Int, Int] = {}
   var serial = 0
 
+  // To the reader: the answers to wait for, in order; room for as many
+  // as may be on their way; and whether it saw the link break.
+  var expect: Channel[Expected] = channel()
+  var room: Channel[Bool] = channel(1)
+  var broke: Channel[Bool] = channel(1)
+
   for c in calls {
+    match broke.receive_within(0) {
+      some(_b) -> {
+        expect.close()
+        link = none
+      }
+      none -> {}
+    }
     match link {
       some(_) -> {}
       none -> {
@@ -763,6 +795,10 @@ private fn connection(where_to: Address, s: Settings, calls: Channel[Call]) {
             link = opened.link
             versions = opened.versions
             serial = opened.serial
+            expect = channel()
+            room = channel(s.in_flight)
+            broke = channel(1)
+            spawn answers(opened.link, expect, room, broke)
           }
           err(e) -> {
             c.reply.send(carry(e))
@@ -784,20 +820,67 @@ private fn connection(where_to: Address, s: Settings, calls: Channel[Call]) {
 
     serial += 1
     let build = c.build
-    let got = exchange_or_send(l, c.api, version, serial, s.id, build(version), c.timeout_ms, c.no_answer)
-    match got {
-      ok(body) -> c.reply.send(Got(version, body))
-      err(e) -> {
-        l.close()
-        link = none
-        c.reply.send(carry(e))
-      }
+    let framed = frame_request(c.api, version, serial, s.id, build(version))
+
+    // With acks 0 nothing says a record arrived: a write lost to a closed
+    // connection is as unknown as one the broker dropped. The next
+    // request finds the connection closed.
+    if c.no_answer {
+      let _sent = l.send(framed)
+      c.reply.send(Got(version, "".to_bytes()))
+      continue
     }
+
+    // A write that fails shows as the read after it: the link closed.
+    room.send(true)
+    expect.send(Expected(serial, c.api, version, c.timeout_ms, c.reply))
+    let _sent = l.send(framed)
   }
 
-  match link {
-    some(l) -> l.close()
-    none -> {}
+  // The reader closes the link once the answers on their way are in.
+  expect.close()
+}
+
+// An answer a connection's reader waits for.
+type Expected {
+  serial: Int
+  api: Int
+  version: Int
+  timeout_ms: Int
+  reply: Channel[Got!]
+}
+
+/*
+  A connection's reader: each answer in turn, to its caller. Once the
+  link breaks, the answers still expected fail as it did, and the writer
+  is told to connect again.
+*/
+private fn answers(link: Link, expect: Channel[Expected], room: Channel[Bool], broke: Channel[Bool]) {
+  var broken: Error? = none
+  var rest = "".to_bytes()
+  for x in expect {
+    match broken {
+      some(e) -> x.reply.send(carry(e))
+      none -> {
+        match read_answer(link, x, rest) {
+          ok(f) -> {
+            rest = f.rest
+            x.reply.send(Got(x.version, f.body))
+          }
+          err(e) -> {
+            link.close()
+            broken = e
+            broke.send(true)
+            x.reply.send(carry(e))
+          }
+        }
+      }
+    }
+    let _freed = room.receive()
+  }
+  match broken {
+    some(_e) -> {}
+    none -> link.close()
   }
 }
 
@@ -891,28 +974,28 @@ private fn read_versions(answer: wire.Reader, flexible: Bool) -> Map[Int, Int] {
   versions
 }
 
-private fn exchange_or_send(link: Link, api: Int, version: Int, serial: Int, client: String, body: Bytes, timeout_ms: Int, no_answer: Bool) -> Bytes! {
-  if not no_answer {
-    return exchange(link, api, version, serial, client, body, timeout_ms)
-  }
-  // With acks 0 nothing says a record arrived: a write lost to a closed
-  // connection is as unknown as one the broker dropped. The next request
-  // finds the connection closed.
-  let _sent = link.send(frame_request(api, version, serial, client, body))
-  "".to_bytes()
-}
-
 /*
   One request and its answer: the header (v2 for flexible versions, v1
   else), the body; then the answer's header is read past (its tagged
   fields too, except for ApiVersions, whose answer header is always v0).
 */
 private fn exchange(link: Link, api: Int, version: Int, serial: Int, client: String, body: Bytes, timeout_ms: Int) -> Bytes! {
-  let flexible = is_flexible(api, version)
-
   // A write that fails shows as the read after it: the connection closed.
   let _sent = link.send(frame_request(api, version, serial, client, body))
-  let frame = read_frame(link, timeout_ms)
+  read_answer(link, Expected(serial, api, version, timeout_ms, channel()), "".to_bytes())?.body
+}
+
+/*
+  The answer to an expected request, past its header; `before` is what
+  was read past the answer before it (answers come one after another,
+  and one read can hold the end of one and the start of the next).
+*/
+private fn read_answer(link: Link, x: Expected, before: Bytes) -> Frame! {
+  let flexible = is_flexible(x.api, x.version)
+  let serial = x.serial
+  let api = x.api
+  let got = read_frame(link, x.timeout_ms, before)
+  let frame = got.body
   var r = wire.reader(frame)
   r.int32()
   if not r.bad and r.n != serial {
@@ -924,7 +1007,13 @@ private fn exchange(link: Link, api: Int, version: Int, serial: Int, client: Str
   if r.bad {
     return Failed("kafka: an answer too short to read")
   }
-  frame.slice(r.at, frame.len())
+  Frame(frame.slice(r.at, frame.len()), got.rest)
+}
+
+// An answer, and what was read past it.
+type Frame {
+  body: Bytes
+  rest: Bytes
 }
 
 // A request with its size and header in front.
@@ -946,18 +1035,27 @@ private fn frame_request(api: Int, version: Int, serial: Int, client: String, bo
 }
 
 /*
-  One whole answer: its 4-byte size, then that many bytes. Parts are
-  joined two by two, so a big answer in many reads costs n log n copies,
-  not n².
+  One whole answer: its 4-byte size, then that many bytes, starting with
+  the bytes `before` it (read past the answer before). Parts are joined
+  two by two, so a big answer in many reads costs n log n copies, not n².
 */
-private fn read_frame(link: Link, timeout_ms: Int) -> Bytes! {
+private fn read_frame(link: Link, timeout_ms: Int, before: Bytes) -> Frame! {
   let deadline = time.now_ms() + timeout_ms
-  var parts: List[Bytes] = []
-  var have = 0
+  var parts = [before]
+  var have = before.len()
   var need = -1
-  var head = "".to_bytes()
+  var head = before
 
-  while need < 0 or have < need + 4 {
+  while true {
+    if need < 0 and head.len() >= 4 {
+      need = head.uint32_be(0)
+      if need > 1_073_741_824 {
+        return Failed("kafka: an answer of {need} bytes: not a Kafka broker, or a damaged connection")
+      }
+    }
+    if need >= 0 and have >= need + 4 {
+      break
+    }
     let got = link.read_within(left(deadline)) catch _e {
       return Unavailable("kafka: no answer within {timeout_ms} ms", {"retry": "yes", "timeout": "yes"})
     }
@@ -969,17 +1067,11 @@ private fn read_frame(link: Link, timeout_ms: Int) -> Bytes! {
     have += data.len()
     if need < 0 {
       head = head + data
-      if head.len() >= 4 {
-        need = head.uint32_be(0)
-        if need < 0 or need > 1_073_741_824 {
-          return Failed("kafka: an answer of {need} bytes: not a Kafka broker, or a damaged connection")
-        }
-      }
     }
   }
 
   let whole = wire.join(parts)
-  whole.slice(4, need + 4)
+  Frame(whole.slice(4, need + 4), whole.slice(need + 4, whole.len()))
 }
 
 // Bytes joined two by two.
@@ -2851,6 +2943,9 @@ enum Push {
   // kept (sending them back would copy every record again).
   Sent(request: Int, answer: Got!)
   Flush(done: Channel[Bool])
+
+  // A producer id and epoch, or none ([]) if InitProducerId failed.
+  Identified(ids: List[Int])
   Stop
 }
 
@@ -2916,6 +3011,10 @@ private fn producer(c: Client) {
   var sticky: Map[String, Int] = {}
   var sticky_fill: Map[String, Int] = {}
   var on_their_way: Map[Int, List[Batch]] = {}
+
+  // Produce requests on their way, per broker, and each one's broker.
+  var requests_to: Map[Int, Int] = {}
+  var request_leader: Map[Int, Int] = {}
   var next_request = 0
   var forced = false
 
@@ -2935,6 +3034,7 @@ private fn producer(c: Client) {
   var pid = -1
   var epoch = -1
   var next_init = 0
+  var asking_id = false
 
   // The records of an AddAll, taken one at a time as if each came alone.
   var all: List[Record] = []
@@ -2947,7 +3047,7 @@ private fn producer(c: Client) {
     // Nothing new is taken while an AddAll's records are: a flush or a
     // stop after it must find them all counted.
     let taking_all = all_at < all.len()
-    let wake = if taking_all { 0 } else { next_wake(waiting, again, s, time.now_ms()) }
+    let wake = if taking_all { 0 } else { next_wake(waiting, again, held(flying, leaders, requests_to, s), s, time.now_ms()) }
     var got: Push? = none
     if not taking_all {
       got = if wake < 0 { c.out.receive() } else { c.out.receive_within(wake) }
@@ -2979,6 +3079,16 @@ private fn producer(c: Client) {
           match msg {
             Stop -> closed_producer(c)
             Flush(done) -> flushers.push(done)
+            Identified(ids) -> {
+              asking_id = false
+              if ids.len() == 2 {
+                pid = ids[0]
+                epoch = ids[1]
+                sequences = {}
+              } else {
+                next_init = now + s.backoff_ms
+              }
+            }
             AddAll(records, from, reply) -> {
               all_call += 1
               all_from = from
@@ -3075,6 +3185,13 @@ private fn producer(c: Client) {
               cur.bytes = cur.bytes + size
               buffered += 1
 
+              // The producer id is asked for while records gather, as
+              // franz-go does, not once they're ready to go.
+              if s.idempotent and pid < 0 and not asking_id and now >= next_init {
+                asking_id = true
+                spawn ask_producer_id(c)
+              }
+
               // Sticky: after `sticky_bytes` (or a full batch) the next
               // records go to another partition, so partitions fill
               // evenly, as franz-go's UniformBytes partitioner does.
@@ -3089,6 +3206,9 @@ private fn producer(c: Client) {
             Sent(request, answer) -> {
               let batches = on_their_way[request] ?? []
               on_their_way.remove(request)
+              let went_to = request_leader[request] ?? -1
+              request_leader.remove(request)
+              requests_to[went_to] = (requests_to[went_to] ?? 1) - 1
               var results: Map[String, PartitionResult] = {}
               var cause: Error? = none
               var lost = ""
@@ -3218,16 +3338,10 @@ private fn producer(c: Client) {
       }
     }
 
-    // A producer id first, for idempotent writes.
-    if s.idempotent and pid < 0 and (waiting.len() > 0 or again.len() > 0) and after >= next_init {
-      match init_producer_id(c) {
-        ok(ids) -> {
-          pid = ids[0]
-          epoch = ids[1]
-          sequences = {}
-        }
-        err(_e) -> next_init = after + s.backoff_ms
-      }
+    // A producer id first, for idempotent writes (again after a failure).
+    if s.idempotent and pid < 0 and not asking_id and (waiting.len() > 0 or again.len() > 0) and after >= next_init {
+      asking_id = true
+      spawn ask_producer_id(c)
     }
 
     // What can go now, by leader.
@@ -3236,7 +3350,12 @@ private fn producer(c: Client) {
       let forcing = flushers.len() > 0 or forced
       forced = false
 
+      // A broker with `max_in_flight` requests on their way gets no more
+      // until one is answered.
       for key in again.keys() {
+        if (requests_to[leaders[key] ?? -1] ?? 0) >= s.in_flight {
+          continue
+        }
         let b = again[key] ?? Batch(topic: "", partition: 0, records: [], replies: [], added: [])
         if b.not_before <= after and not (flying[key] ?? false) {
           var resend = b
@@ -3256,6 +3375,9 @@ private fn producer(c: Client) {
       }
 
       for key in ready_to_go(waiting, flying, again, leaders, s, forcing, after) {
+        if (requests_to[leaders[key] ?? -1] ?? 0) >= s.in_flight {
+          continue
+        }
         let b = waiting[key] ?? none_batch()
         let parts = split_batch(b, s.batch_bytes)
         var first = parts[0]
@@ -3283,6 +3405,8 @@ private fn producer(c: Client) {
         let batches = by_leader[leader] ?? []
         next_request += 1
         on_their_way[next_request] = batches
+        request_leader[next_request] = leader
+        requests_to[leader] = (requests_to[leader] ?? 0) + 1
 
         // Each batch to an encoder of its own, without the replies
         // (the producer keeps them); the sender gets only where each goes.
@@ -3385,24 +3509,44 @@ private fn backoff(s: Settings, tries: Int) -> Int {
   wait
 }
 
-// How long the producer process may wait before something is due: a
-// lingering batch, a retry, a delivery time limit. -1: nothing is.
-private fn next_wake(waiting: Map[String, Batch], again: Map[String, Batch], s: Settings, now: Int) -> Int {
+/*
+  How long the producer process may wait before something is due: a
+  lingering batch, a retry, a delivery time limit. -1: nothing is. A
+  batch `held` back (its partition has one on its way, or its broker
+  has all the requests it may) waits for an answer, not its linger:
+  only its delivery time limit counts.
+*/
+private fn next_wake(waiting: Map[String, Batch], again: Map[String, Batch], held: Map[String, Bool], s: Settings, now: Int) -> Int {
   var wake = -1
-  for b in waiting.values() {
+  for key in waiting.keys() {
+    let b = waiting[key] ?? none_batch()
     if b.records.len() == 0 {
       continue
     }
-    var due = b.started + s.linger
+    var due = if held.has(key) { -1 } else { b.started + s.linger }
     if s.delivery_ms > 0 {
-      due = earliest(due, b.added[0] + s.delivery_ms)
+      let expires = b.added[0] + s.delivery_ms
+      due = if due < 0 { expires } else { earliest(due, expires) }
     }
-    wake = earliest_wake(wake, due - now)
+    if due >= 0 {
+      wake = earliest_wake(wake, due - now)
+    }
   }
   for b in again.values() {
     wake = earliest_wake(wake, b.not_before - now)
   }
   wake
+}
+
+// The partitions whose batches can't go now, whatever their linger.
+private fn held(flying: Map[String, Bool], leaders: Map[String, Int], requests_to: Map[Int, Int], s: Settings) -> Map[String, Bool] {
+  var out: Map[String, Bool] = {}
+  for key in leaders.keys() {
+    if (flying[key] ?? false) or (requests_to[leaders[key] ?? -1] ?? 0) >= s.in_flight {
+      out[key] = true
+    }
+  }
+  out
 }
 
 private fn earliest(a: Int, b: Int) -> Int {
@@ -3547,6 +3691,14 @@ private fn leaderless(t: Topic) -> Bool {
     }
   }
   false
+}
+
+// A process asking for a producer id, the answer to the producer.
+private fn ask_producer_id(c: Client) {
+  match init_producer_id(c) {
+    ok(ids) -> c.out.send(Identified(ids))
+    err(_e) -> c.out.send(Identified([]))
+  }
 }
 
 // InitProducerId: the producer id and epoch idempotent writes use.

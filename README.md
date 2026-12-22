@@ -64,7 +64,7 @@ let client = kafka.connect(kafka.brokers(["kafka-1.montreal.local:9092", "kafka-
 
 The brokers given are where the client starts: it learns the others (and every topic's leaders) from them. `connect` fails if none of them can be reached.
 
-A client is a process that keeps one connection per broker and per kind of work (producing, fetching, everything else, and one per group member), so a long fetch never holds up a produce. A `Client` value only holds channels to that process: copy it to as many processes as you like; they share its connections and batches.
+A client is a process that keeps one connection per broker and per kind of work (producing, fetching, everything else, and one per group member), so a long fetch never holds up a produce. Requests on a connection don't wait for the answer before them: up to `max_in_flight` (5) are on their way at once, and a reader process hands each answer to its caller. A `Client` value only holds channels to that process: copy it to as many processes as you like; they share its connections and batches.
 
 `client.close()` writes what's still waiting, then closes everything. Calls after it fail with `Unavailable` ("the client is closed").
 
@@ -100,6 +100,7 @@ kafka.oauth_bearer(token)
 | `with_login(sasl)` | `kafka.plain`, `kafka.scram_sha256`, `kafka.scram_sha512` or `kafka.oauth_bearer`. | none |
 | `dial_timeout(ms)` | The longest wait to connect, TLS and login included. | 10000 |
 | `request_timeout(ms)` | The longest wait for an answer. | 30000 |
+| `max_in_flight(n)` | How many requests may be on their way on one connection (Produce: to one broker) before the next waits for an answer, as franz-go's. | 5 |
 | `metadata_max_age(ms)` | How long topics and leaders are trusted before they're asked again. | 300000 |
 | `allow_auto_topic_creation()` | Asking for a topic that doesn't exist creates it (if the brokers allow it). | off |
 | `retry_unknown_topics(times)` | How many times a topic the brokers don't know yet (just created) is asked for again before it's `NotFound`. | 4 |
@@ -187,7 +188,7 @@ Records produced at the same time, from any number of processes, share batches. 
 
 `Produced` holds `topic`, `partition`, `offset` and `timestamp` (the broker's, for topics with log-append time). With acks 0 the offset is -1: nobody answers.
 
-Idempotence (the default) means a batch retried after a lost answer is never written twice, and records keep their order through retries: one batch per partition is on its way at a time. A batch that can't be written (an ACL refusal, a record too large) fails its records only; the next batch starts a new producer id.
+Idempotence (the default) means a batch retried after a lost answer is never written twice, and records keep their order through retries: one batch per partition is on its way at a time, while up to `max_in_flight` requests (for other partitions) go to the same broker. The producer id is asked for while the first records gather. A batch that can't be written (an ACL refusal, a record too large) fails its records only; the next batch starts a new producer id.
 
 Compression (`compress("zstd", 0)`) is per batch. The codecs come from the [gzip](https://github.com/binx-lang/compiler) standard library and the [snappy](https://github.com/binx-packages/snappy), [lz4](https://github.com/binx-packages/lz4) and [zstd](https://github.com/binx-packages/zstd) packages; every one is read back by Kafka's own tools (the tests check this with `rpk`). Reading decompresses whatever comes, the old message formats v0 and v1 included.
 

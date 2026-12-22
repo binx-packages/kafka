@@ -37,6 +37,9 @@ type Req {
 // What it does with a request.
 enum Reply {
   Answer(body: Bytes)
+
+  // Kept, and written with the next answer: two answers in one write.
+  HoldBack(body: Bytes)
   WrongSerial(body: Bytes)
   Raw(data: Bytes)
   InPieces(body: Bytes)
@@ -87,6 +90,7 @@ fn counter(hub: Channel[Asked], script: fn(Req) -> Reply) {
 
 fn serve(c: net.Conn, hub: Channel[Asked]) {
   var buffer = "".to_bytes()
+  var held = "".to_bytes()
   while true {
     let got = match c.read_bytes() {
       some(d) -> d
@@ -112,7 +116,11 @@ fn serve(c: net.Conn, hub: Channel[Asked]) {
       let reply: Channel[Reply] = channel(1)
       hub.send(Asked(q, reply))
       match reply.receive() ?? Hangup {
-        Answer(body) -> c.write_bytes(framed(q, q.serial, body))
+        Answer(body) -> {
+          c.write_bytes(held + framed(q, q.serial, body))
+          held = "".to_bytes()
+        }
+        HoldBack(body) -> held = held + framed(q, q.serial, body)
         WrongSerial(body) -> c.write_bytes(framed(q, q.serial + 1000, body))
         Raw(data) -> c.write_bytes(data)
         InPieces(body) -> {
@@ -590,6 +598,63 @@ fn test_a_dropped_connection_is_opened_again() -> ! {
   c.close()
 }
 
+// Metadata from a process of its own, its outcome to `out`.
+fn ask_metadata(c: kafka.Client, out: Channel[String]) {
+  match c.metadata([], true) {
+    ok(m) -> out.send("{m.brokers.len()} broker")
+    err(e) -> out.send("{kind_name(e.kind)}: {e.message}")
+  }
+}
+
+/*
+  Requests go one after another without waiting for answers, so two
+  answers can come in one read: each goes to its caller.
+*/
+fn test_answers_that_come_together() -> ! {
+  pretend(21114, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    if q.nth == 1 {
+      return HoldBack(metadata_answer(q, 21114, []))
+    }
+    Answer(metadata_answer(q, 21114, []))
+  })
+  let c = kafka.connect(at(21114))?
+  let out: Channel[String] = channel()
+  spawn ask_metadata(c, out)
+  spawn ask_metadata(c, out)
+  assert_eq(out.receive() ?? "", "1 broker")
+  assert_eq(out.receive() ?? "", "1 broker")
+  c.close()
+}
+
+/*
+  A connection that breaks with two answers on their way: both fail,
+  are tried again, and the retries open a new connection.
+*/
+fn test_a_connection_breaks_with_answers_on_their_way() -> ! {
+  pretend(21115, fn(q: Req) -> Reply {
+    if q.api == 18 {
+      return Answer(versions_answer(EVERY))
+    }
+    if q.nth == 1 {
+      return HoldBack(metadata_answer(q, 21115, []))
+    }
+    if q.nth == 2 {
+      return Hangup
+    }
+    Answer(metadata_answer(q, 21115, []))
+  })
+  let c = kafka.connect(at(21115))?
+  let out: Channel[String] = channel()
+  spawn ask_metadata(c, out)
+  spawn ask_metadata(c, out)
+  assert_eq(out.receive() ?? "", "1 broker")
+  assert_eq(out.receive() ?? "", "1 broker")
+  c.close()
+}
+
 fn test_a_controller_the_client_doesn_t_know() {
   // Metadata names controller 7, which isn't among the brokers.
   pretend(21113, fn(q: Req) -> Reply {
@@ -948,6 +1013,59 @@ fn test_produce_all_calls_sharing_a_batch() -> ! {
   }
   assert(kafka.has_text(got, "ok 0@10"), got.join(", "))
   assert(kafka.has_text(got, "ok 0@20") and kafka.has_text(got, "ok 0@21"), got.join(", "))
+  c.close()
+}
+
+// A record to `partition`, from a process of its own: with produce_all,
+// so it's ready at once, without lingering.
+fn produce_to(c: kafka.Client, partition: Int, out: Channel[String]) {
+  out.send(produced(c.produce_all([kafka.record("deliveries", "", "colis").to_partition(partition)])[0]))
+}
+
+/*
+  max_in_flight(1): partition 1's batch, ready while partition 0's
+  request waits for its answer, goes once that answer is in.
+*/
+fn test_a_broker_with_its_requests_on_their_way_gets_no_more() -> ! {
+  pretend(21141, producing(21141, capped(AT_7), ids, fn(q: Req) -> Reply {
+    if q.nth == 0 {
+      time.sleep(300)
+      return Answer(produce_answer(q, 0, 10, ""))
+    }
+    Answer(produce_answer(q, 0, 20, ""))
+  }))
+  let c = kafka.connect(at(21141).max_in_flight(1))?
+  let out: Channel[String] = channel()
+  spawn produce_to(c, 0, out)
+  time.sleep(50)
+  spawn produce_to(c, 1, out)
+  assert_eq(out.receive() ?? "", "ok 0@10")
+  assert_eq(out.receive() ?? "", "ok 1@20")
+  c.close()
+}
+
+/*
+  max_in_flight(1): partition 0's retry, due while partition 1's request
+  waits for its answer, goes once that answer is in.
+*/
+fn test_a_retry_waits_for_room_too() -> ! {
+  pretend(21142, producing(21142, capped(AT_7), ids, fn(q: Req) -> Reply {
+    if q.nth == 0 {
+      return Answer(produce_answer(q, 6, -1, ""))
+    }
+    if q.nth == 1 {
+      time.sleep(400)
+      return Answer(produce_answer(q, 0, 20, ""))
+    }
+    Answer(produce_answer(q, 0, 30, ""))
+  }))
+  let c = kafka.connect(at(21142).retry(2, 200, 400).max_in_flight(1))?
+  let out: Channel[String] = channel()
+  spawn produce_to(c, 0, out)
+  time.sleep(50)
+  spawn produce_to(c, 1, out)
+  assert_eq(out.receive() ?? "", "ok 1@20")
+  assert_eq(out.receive() ?? "", "ok 0@30")
   c.close()
 }
 
