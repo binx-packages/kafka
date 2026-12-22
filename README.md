@@ -370,7 +370,7 @@ Medians of 5 interleaved runs of 20 calls each (December 2026). BinX's tuned pro
 - **Default**: `binx bench`, and both clients with their default settings.
 - **Tuned**: BinX built with `--unchecked` (no overflow or bounds checks: `binx bench --unchecked`). The produce settings are `linger_ms(5)` and `max_buffered_records(40000)` (franz-go: `ProducerLinger(5ms)`, `MaxBufferedRecords(40000)`); the consume setting is a 10 MB `partition_bytes` (franz-go: `FetchMaxPartitionBytes(10MB)`).
 
-Consuming ties franz-go. Producing is within 10% of franz-go's default and about 1.5 times its tuned run: of BinX's 12 ms of CPU a call, half goes to allocating, copying and freeing (records copied into the producer, batches into the encoders, `List[Int]` turned into `Bytes`), and 1 ms to the CRC32C, computed a byte at a time where Go uses the CPU's CRC instruction.
+Consuming ties franz-go. Producing is within 10% of franz-go's default and about 1.5 times its tuned run: of BinX's 12 ms of CPU a call, half goes to allocating, copying and freeing (records copied into the producer, batches into the encoders, `List[Int]` turned into `Bytes`), and 1 ms to the CRC32C, computed in software (slicing-by-8) where Go uses the CPU's CRC instruction.
 
 ## Compatibility
 
