@@ -61,7 +61,7 @@ private fn ready(c: kafka.Client) -> ! {
 */
 private fn made_once(c: kafka.Client) {
   let made: Channel[Bool] = channel_named("bench-deliveries-made")
-  match made.receive_within(0) {
+  match made.receive_within(0).value() {
     some(_v) -> {}
     none -> kafka.create_topic(c, kafka.topic(WRITE_TO, 3, 1)) catch {}
   }

@@ -248,7 +248,7 @@ fn test_send_and_flush() -> ! {
   c.flush()
   var written = 0
   for _i in 0..50 {
-    match results.receive_within(0) {
+    match results.receive_within(0).value() {
       some(r) -> {
         r?
         written += 1

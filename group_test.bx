@@ -51,7 +51,7 @@ fn fill(c: kafka.Client, partitions: Int, count: Int) -> String! {
 */
 fn poller(cons: kafka.Consumer, stop: Channel[Bool], read: Channel[String]) {
   while true {
-    match stop.receive_within(0) {
+    match stop.receive_within(0).value() {
       some(_b) -> {
         cons.close()
         read.close()
@@ -104,7 +104,7 @@ fn shared(a: List[String], b: List[String], total: Int) -> Bool {
 fn drain(read: Channel[String], seen: Map[String, Bool]) -> Map[String, Bool] {
   var out = seen
   while true {
-    match read.receive_within(0) {
+    match read.receive_within(0).value() {
       some(v) -> {
         assert(not v.starts_with("!"), v)
         out[v] = true

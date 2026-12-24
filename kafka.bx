@@ -780,7 +780,7 @@ private fn connection(where_to: Address, s: Settings, calls: Channel[Call]) {
   var broke: Channel[Bool] = channel(1)
 
   for c in calls {
-    match broke.receive_within(0) {
+    match broke.receive_within(0).value() {
       some(_b) -> {
         expect.close()
         link = none
@@ -1294,7 +1294,7 @@ type Client {
     }
     let reply: Channel[Got!] = channel()
     calls.send(Call(q.api, q.min, q.max, q.build, timeout_ms, reply, q.no_answer))
-    match reply.receive_within(timeout_ms + 1_000) {
+    match reply.receive_within(timeout_ms + 1_000).value() {
       some(got) -> got
       none -> Unavailable("kafka: no answer from broker {node} within {timeout_ms} ms", {"retry": "yes", "timeout": "yes"})
     }
@@ -1305,9 +1305,10 @@ type Client {
   // `fresh` says so.
   fn metadata(self, topics: List[String], fresh: Bool) -> Metadata! {
     if not fresh {
-      let known: Channel[Metadata?] = channel()
+      let known: Channel[Latest] = channel()
       self.box.send(Known(known))
-      match known.receive() ?? none {
+      let last = known.receive() ?? Latest(none)
+      match last.metadata {
         some(m) -> {
           if time.now_ms() - m.at_ms < self.settings.metadata_ms and has_topics(m, topics) {
             return m
@@ -1420,11 +1421,16 @@ type Request {
   no_answer: Bool
 }
 
+// The cluster as last learnt: none before the first answer.
+type Latest {
+  metadata: Metadata?
+}
+
 // What the client process is asked.
 enum Ask {
   Route(node: Int, lane: Int, reply: Channel[Routed])
   Learn(m: Metadata)
-  Known(reply: Channel[Metadata?])
+  Known(reply: Channel[Latest])
   Forget
   NewLane(reply: Channel[Int])
   DropLane(lane: Int)
@@ -1533,7 +1539,7 @@ private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
         known = fresh
         latest = m
       }
-      Known(reply) -> reply.send(latest)
+      Known(reply) -> reply.send(Latest(latest))
       Forget -> latest = none
       NewLane(reply) -> {
         reply.send(next_lane)
@@ -3127,7 +3133,7 @@ private fn producer(c: Client) {
     let wake = if taking_all { 0 } else { next_wake(waiting, again, held(flying, leaders, requests_to, s), s, time.now_ms()) }
     var got: Push? = none
     if not taking_all {
-      got = if wake < 0 { c.out.receive() } else { c.out.receive_within(wake) }
+      got = if wake < 0 { c.out.receive() } else { c.out.receive_within(wake).value() }
     }
     let now = time.now_ms()
     let wall = time.now().unix_ms()
@@ -3147,7 +3153,7 @@ private fn producer(c: Client) {
         // without lingering, as after a flush.
         forced = all_at == all.len()
       } else if taken > 0 {
-        msg_now = c.out.receive_within(0)
+        msg_now = c.out.receive_within(0).value()
       }
       taken += 1
       match msg_now {
@@ -4376,7 +4382,7 @@ private fn consumer(c: Client, box: Channel[Want], start: Membership, first: Lis
         wait = earliest_wake(wait, last_commit + s.commit_every_ms - now)
       }
     }
-    let got = if wait < 0 { box.receive() } else { box.receive_within(wait) }
+    let got = if wait < 0 { box.receive() } else { box.receive_within(wait).value() }
 
     if grouped and g.joined {
       let t = time.now_ms()
@@ -4611,7 +4617,7 @@ private fn poll_once(c: Client, at: Map[String, Position], paused: List[String],
   var failure_seen: Error? = none
   while waiting > 0 {
     let wait = if membership.joined { s.heartbeat_ms } else { s.max_wait_ms + s.request_ms }
-    match results.receive_within(wait) {
+    match results.receive_within(wait).value() {
       some(got) -> {
         waiting -= 1
         match got {
