@@ -781,9 +781,17 @@ fn test_oauthbearer_sends_the_token() -> ! {
       if message.hex() == expected.hex() {
         w.int16(0)
         w.nullable_string(none)
+      } else if (message.to_string() ?? "").contains("revoked") {
+        // As a real broker does: code 0, and why in JSON.
+        w.int16(0)
+        w.nullable_string(none)
+        w.bytes32("\{\"status\":\"invalid_token\"\}".to_bytes())
+        w.int64(0)
+        return Answer(w.done())
       } else {
+        // The one byte that ends a refusal comes here too.
         w.int16(58)
-        w.nullable_string("")
+        w.nullable_string(message.hex() == "01" ? "ended" : "")
       }
       w.bytes32("".to_bytes())
       w.int64(0)
@@ -795,6 +803,8 @@ fn test_oauthbearer_sends_the_token() -> ! {
   c.close()
   let refused = connected(at(21124).with_login(kafka.oauth_bearer("expired")))
   assert(refused.contains("login refused: SASL_AUTHENTICATION_FAILED"), refused)
+  let revoked = connected(at(21124).with_login(kafka.oauth_bearer("revoked")))
+  assert(revoked.contains("refused the token: \{\"status\":\"invalid_token\"\}"), revoked)
 }
 
 fn test_scram_values_are_found_by_name() {

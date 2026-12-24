@@ -1115,7 +1115,18 @@ private fn sign_in(link: Link, s: Settings, versions: Map[Int, Int], first: Int,
     }
     OAuthBearer(token) -> {
       serial += 1
-      authenticate(link, s, version, serial, "n,,".to_bytes() + soh() + "auth=Bearer {token}".to_bytes() + soh() + soh(), deadline)
+      let said = authenticate(link, s, version, serial, "n,,".to_bytes() + soh() + "auth=Bearer {token}".to_bytes() + soh() + soh(), deadline)
+
+      // A refused token can come with code 0 and the reason in JSON. The
+      // broker then waits for one byte before it refuses for good (RFC 7628,
+      // 3.2.3); what it says to that adds nothing to the reason.
+      if said.len() > 0 {
+        serial += 1
+        let _ = authenticate(link, s, version, serial, soh(), deadline) catch _ {
+          said
+        }
+        return Unauthorized("kafka: the broker refused the token: {said.to_string() ?? said.hex()}", {"code": "58", "name": code_name(58)})
+      }
     }
     Scram(user, password, bits) -> {
       let nonce = base64.encode(crypto.random_bytes(24))

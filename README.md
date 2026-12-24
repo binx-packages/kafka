@@ -312,7 +312,7 @@ Every failure has a kind, and one from the brokers keeps Kafka's code and name: 
 | `NotFound` | A topic, partition, group or setting that doesn't exist. |
 | `Conflict` | A topic that exists, a group that isn't empty. |
 | `Forbidden` | An ACL refused it (topic, group, cluster, transactional id). |
-| `Unauthorized` | A wrong login: a password, a mechanism the broker doesn't offer, a broker that couldn't prove it knows the SCRAM password. |
+| `Unauthorized` | A wrong login: a password, a token (with the broker's reason), a mechanism the broker doesn't offer, a broker that couldn't prove it knows the SCRAM password. |
 | `Invalid` | A request the broker refused: a bad setting, a record too large, a partition that doesn't exist, a wrong group generation. |
 | `Failed` | Anything else, and answers that can't be read. |
 
