@@ -34,7 +34,7 @@ fn patch(b: Bytes, at: Int, size: Int, value: Int) -> Bytes {
 
 // The batch's CRC written again, after a patch.
 fn recrc(b: Bytes) -> Bytes {
-  patch(b, 17, 4, wire.crc32c(b, 21, b.len()))
+  patch(b, 17, 4, gzip.crc32c(b.slice(21, b.len()), 0))
 }
 
 // A batch at `base`, from `producer`, with these attributes.

@@ -40,6 +40,14 @@ fn test_varints_are_seven_bits_a_byte() {
   assert_eq(w.done().hex(), "00ac02010281" + "01" + "ffffffffffffffffff01")
 }
 
+fn test_the_size_of_a_varint_is_what_it_takes() {
+  for n in [0, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152, 268_435_455, 268_435_456, 1 << 40, 1 << 62, -1] {
+    var w = wire.writer()
+    w.uvarint(n)
+    assert_eq(wire.varint_size(n), w.len())
+  }
+}
+
 fn test_strings_and_bytes_in_both_shapes() {
   var w = wire.writer()
   w.string("qc")
@@ -229,12 +237,6 @@ fn test_tagged_fields_are_skipped() {
 
 // ================================================================ checksums and hashes
 
-fn test_crc32c_matches_the_standard_check_value() {
-  let b = "123456789".to_bytes()
-  assert_eq(wire.crc32c(b, 0, b.len()), 3808858755)
-  assert_eq(wire.crc32c(b, 0, 0), 0)
-}
-
 fn test_murmur2_matches_java_s() {
   assert_eq(signed(wire.murmur2("21".to_bytes())), -973932308)
   assert_eq(signed(wire.murmur2("foobar".to_bytes())), -790332482)
@@ -252,7 +254,7 @@ fn test_keys_land_where_java_puts_them() {
   assert_eq(wire.key_partition("".to_bytes(), 3), (wire.murmur2("".to_bytes()) & 2147483647) % 3)
 }
 
-fn test_big_parts_are_kept_whole() {
+fn test_many_bytes_at_once() {
   var big: List[Int] = []
   for i in 0..600 {
     big.push(i & 255)

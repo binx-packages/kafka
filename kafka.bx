@@ -107,6 +107,8 @@ type Settings {
   delivery_ms: Int = 120_000
   partitioner: String = "sticky"
   sticky_bytes: Int = 65_536
+  all_sticky_bytes: Int = 131_072
+  early_bytes: Int = 131_072
 
   // Consuming.
   max_wait_ms: Int = 5_000
@@ -287,10 +289,20 @@ type Settings {
   }
 
   // Sticky: how many bytes go to one partition before the next records
-  // go to another (64 KB, as franz-go's UniformBytes partitioner).
+  // go to another (64 KB, as franz-go's UniformBytes partitioner; 128 KB
+  // for a `produce_all`'s, whose records are all there already).
   fn sticky_after_bytes(self, n: Int) -> Settings {
     var s = self
     s.sticky_bytes = positive(n, 65_536)
+    s.all_sticky_bytes = s.sticky_bytes
+    s
+  }
+
+  // `produce_all`: how many bytes of a partition are worth sending while
+  // the rest of the records still come in (128 KB).
+  fn send_early_after_bytes(self, n: Int) -> Settings {
+    var s = self
+    s.early_bytes = positive(n, 131_072)
     s
   }
 
@@ -635,6 +647,13 @@ let GENERAL = 0
 let PRODUCING = 1
 let FETCHING = 2
 
+// Not a request: the connection is made, so the first real one finds it.
+let CONNECT_ONLY = -1
+
+private fn no_body(_version: Int) -> Bytes {
+  "".to_bytes()
+}
+
 // The first version where a request (and its answer) is flexible.
 private fn flexible_from(api: Int) -> Int {
   match api {
@@ -806,6 +825,9 @@ private fn connection(where_to: Address, s: Settings, calls: Channel[Call]) {
           }
         }
       }
+    }
+    if c.api == CONNECT_ONLY {
+      continue
     }
     let l = link ?? panic("no link")
 
@@ -1025,19 +1047,18 @@ private fn frame_request(api: Int, version: Int, serial: Int, client: String, bo
   w.int32(serial)
   w.nullable_string(client)
   w.tags(is_flexible(api, version))
-  var framed = w.out
-  let size = framed.len() - 4 + body.len()
-  framed[0] = (size >> 24) & 255
-  framed[1] = (size >> 16) & 255
-  framed[2] = (size >> 8) & 255
-  framed[3] = size & 255
-  (Bytes.from_list(framed) ?? "".to_bytes()) + body
+  let size = w.len() - 4 + body.len()
+  w.out[0] = (size >> 24) & 255
+  w.out[1] = (size >> 16) & 255
+  w.out[2] = (size >> 8) & 255
+  w.out[3] = size & 255
+  w.raw(body)
+  w.done()
 }
 
 /*
   One whole answer: its 4-byte size, then that many bytes, starting with
-  the bytes `before` it (read past the answer before). Parts are joined
-  two by two, so a big answer in many reads costs n log n copies, not n².
+  the bytes `before` it (read past the answer before).
 */
 private fn read_frame(link: Link, timeout_ms: Int, before: Bytes) -> Frame! {
   let deadline = time.now_ms() + timeout_ms
@@ -1074,7 +1095,6 @@ private fn read_frame(link: Link, timeout_ms: Int, before: Bytes) -> Frame! {
   Frame(whole.slice(4, need + 4), whole.slice(need + 4, whole.len()))
 }
 
-// Bytes joined two by two.
 // ---------------------------------------------------------------- logging in: SASL
 
 /*
@@ -1358,6 +1378,10 @@ type Client {
     let reply: Channel[Numbered] = channel()
     let step = self.settings.max_buffered
     var from = 0
+    match records.first() {
+      some(r) -> self.out.send(Soon(r.topic))
+      none -> return []
+    }
     if records.len() <= step {
       self.out.send(AddAll(records, 0, reply))
       from = records.len()
@@ -1373,20 +1397,18 @@ type Client {
     var out = List.filled(records.len(), closed_produced())
     var got = 0
     while got < records.len() {
-      let n = reply.receive() ?? Numbered([], closed_produced(), [], [])
-      match n.outcome {
-        ok(p) -> {
-          for k in 0..n.ats.len() {
-            out[n.ats[k]] = Produced(p.topic, p.partition, n.offsets[k], n.times[k])
+      let n = reply.receive() ?? Numbered([], closed_produced(), [])
+      var k = 0
+      for run in n.runs {
+        for i in 0..run.count {
+          out[run.at + i] = match n.outcome {
+            ok(p) -> Produced(p.topic, p.partition, if p.offset < 0 { -1 } else { p.offset + k }, if n.times.len() > 0 { n.times[k] } else { p.timestamp })
+            err(e) -> carry_produced(e)
           }
-        }
-        err(e) -> {
-          for at in n.ats {
-            out[at] = carry_produced(e)
-          }
+          k += 1
         }
       }
-      got += n.ats.len()
+      got += k
     }
     out
   }
@@ -1440,6 +1462,7 @@ type Latest {
 // What the client process is asked.
 enum Ask {
   Route(node: Int, lane: Int, reply: Channel[Routed])
+  Ready(node: Int, lane: Int)
   Learn(m: Metadata)
   Known(reply: Channel[Latest])
   Forget
@@ -1531,7 +1554,9 @@ private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
             }
           }
         }
-        let name = "{target}/{lane}/{where_to.text()}"
+        // By address: a seed broker's connection serves the broker it
+        // turned out to be.
+        let name = "{lane}/{where_to.text()}"
         match lanes[name] {
           some(c) -> reply.send(ToLane(c))
           none -> {
@@ -1540,6 +1565,20 @@ private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
             lanes[name] = calls
             reply.send(ToLane(calls))
           }
+        }
+      }
+      Ready(node, lane) -> {
+        match known[node] {
+          some(a) -> {
+            let name = "{lane}/{a.text()}"
+            if not closed and not lanes.has(name) {
+              let calls: Channel[Call] = channel()
+              spawn connection(a, s, calls)
+              lanes[name] = calls
+              calls.send(Call(CONNECT_ONLY, 0, 0, no_body, 0, channel(1), true))
+            }
+          }
+          none -> {}
         }
       }
       Learn(m) -> {
@@ -1558,7 +1597,7 @@ private fn brain(seeds: List[Address], s: Settings, box: Channel[Ask]) {
       }
       DropLane(lane) -> {
         for name in lanes.keys() {
-          if name.split("/")[1] == "{lane}" {
+          if name.split("/")[0] == "{lane}" {
             (lanes[name] ?? channel()).close()
             lanes.remove(name)
           }
@@ -2451,191 +2490,87 @@ private fn codec_name(n: Int) -> String {
 }
 
 /*
-  A batch of records, offsets from 0 (the broker gives the real ones).
-  Times are relative to the first record's; `now` stands in for records
-  without one.
-
-  The records are measured first, then written byte by byte into one
-  list made at its full size: growing a list one `push` at a time, or
-  a Writer per record, cost ten times more (a helper or a `var fn`
-  can't write into a list without copying it, so the writing is here).
+  Records as a batch holds them, written one after another as they come:
+  offsets from 0 (the broker gives the real ones), times counted from the
+  first record's.
 */
+type Written {
+  data: wire.Writer = wire.Writer()
+  count: Int = 0
+  first_time: Int = 0
+  last_time: Int = 0
+
+  // One more record, at `at` (Unix milliseconds).
+  var fn add(self, r: Record, at: Int) {
+    if self.count == 0 {
+      self.first_time = at
+      self.last_time = at
+    }
+    if at > self.last_time {
+      self.last_time = at
+    }
+    let delta = at - self.first_time
+    var more = 0
+    for h in r.headers {
+      more += header_size(h)
+    }
+    self.data.record(delta, self.count, r.key, r.value, r.headers.len(), more)
+    for h in r.headers {
+      self.data.varint(h.key.len())
+      self.data.raw(h.key.to_bytes())
+      self.data.varbytes(h.value)
+    }
+    self.count += 1
+  }
+
+  // The whole batch: its header, then the records, compressed if asked.
+  fn batch(self, p: Idempotence, codec: String, level: Int) -> Bytes {
+    let number = codec_number(codec)
+    let raw = self.data.done()
+    // A codec Kafka doesn't know (connect refuses them) writes nothing
+    // compressed.
+    let packed = if number == 0 { raw } else { compress(codec, level, raw) catch _e { raw } }
+
+    // From the attributes to the end: what the CRC covers.
+    var tail = wire.writer()
+    tail.int16(number)
+    tail.int32(self.count - 1)
+    tail.int64(self.first_time)
+    tail.int64(self.last_time)
+    tail.int64(p.id)
+    tail.int16(p.epoch)
+    tail.int32(p.sequence)
+    tail.int32(self.count)
+    let head = tail.done()
+
+    var w = wire.writer()
+    w.int64(0)
+    w.int32(head.len() + packed.len() + 9)
+    w.int32(-1)
+    w.int8(2)
+    w.int32(gzip.crc32c(packed, gzip.crc32c(head, 0)))
+    w.raw(head)
+    w.raw(packed)
+    w.done()
+  }
+}
+
+// A batch of these records; `now` stands in for records without a time.
 fn encode_batch(records: List[Record], p: Idempotence, codec: String, level: Int, now: Int) -> Bytes {
-  var base_time = -1
-  var max_time = -1
+  var w = Written()
   for r in records {
-    let t = if r.timestamp > 0 { r.timestamp } else { now }
-    if base_time < 0 or t < base_time {
-      base_time = t
-    }
-    if t > max_time {
-      max_time = t
-    }
+    w.add(r, if r.timestamp > 0 { r.timestamp } else { now })
   }
-
-  // How long each record is, and all of them with their lengths.
-  var sizes = List.filled(records.len(), 0)
-  var total = 0
-  for i in 0..records.len() {
-    let r = records[i]
-    let t = if r.timestamp > 0 { r.timestamp } else { now }
-    let size = record_size(r, t - base_time, i)
-    sizes[i] = size
-    total += record_size_size(r, size) + size
-  }
-
-  /*
-    Then written: step -1 is the record's length, the others its fields,
-    each a varint and maybe bytes after it: 0 the attributes, 1 the time
-    delta, 2 the offset delta, 3 the key, 4 the value, 5 the number of
-    headers, then two steps a header (its name, its value). Chosen here
-    rather than in helpers: a call a step cost a third of the time.
-  */
-  let empty = "".to_bytes()
-  var body = List.filled(total, 0)
-  var at = 0
-  for i in 0..records.len() {
-    let r = records[i]
-    let t = if r.timestamp > 0 { r.timestamp } else { now }
-    let steps = 6 + 2 * r.headers.len()
-    for step in -1..steps {
-      var num = 0
-      var data = empty
-      if step < 0 {
-        num = sizes[i]
-      } else if step == 1 {
-        num = t - base_time
-      } else if step == 2 {
-        num = i
-      } else if step == 3 or step == 4 {
-        match if step == 3 { r.key } else { r.value } {
-          some(b) -> {
-            num = b.len()
-            data = b
-          }
-          none -> num = -1
-        }
-      } else if step == 5 {
-        num = r.headers.len()
-      } else if step >= 6 {
-        let h = r.headers[(step - 6) / 2]
-        if step % 2 == 0 {
-          data = h.key.to_bytes()
-          num = data.len()
-        } else {
-          match h.value {
-            some(b) -> {
-              num = b.len()
-              data = b
-            }
-            none -> num = -1
-          }
-        }
-      }
-
-      // The number, zigzagged, as a varint; then the bytes.
-      var u = (num << 1) ^ (num >> 63)
-      while u >= 128 or u < 0 {
-        body[at] = (u & 127) | 128
-        at += 1
-        u = (u >> 7) & 144115188075855871
-      }
-      body[at] = u
-      at += 1
-      let n = data.len()
-      for k in 0..n {
-        body[at + k] = data.byte(k)
-      }
-      at += n
-    }
-  }
-
-  let number = codec_number(codec)
-  // A codec Kafka doesn't know (connect refuses them) writes nothing
-  // compressed.
-  let raw = Bytes.from_list(body) ?? "".to_bytes()
-  let packed = if number == 0 { raw } else { compress(codec, level, raw) catch _e { raw } }
-
-  // From the attributes to the end: what the CRC covers.
-  var tail = wire.writer()
-  tail.int16(number)
-  tail.int32(records.len() - 1)
-  tail.int64(base_time)
-  tail.int64(max_time)
-  tail.int64(p.id)
-  tail.int16(p.epoch)
-  tail.int32(p.sequence)
-  tail.int32(records.len())
-  let covered = tail.done() + packed
-
-  var w = wire.writer()
-  w.int64(0)
-  w.int32(covered.len() + 9)
-  w.int32(-1)
-  w.int8(2)
-  w.int32(snappy.crc32c(covered))
-  w.done() + covered
+  w.batch(p, codec, level)
 }
 
-/*
-  How long a record is, after its length: the numbers of its steps as
-  varints, and their bytes. The varints are measured inline: a call to
-  a function of Ints alone (compiled apart, on a stack of its own) a
-  number cost more than the measuring.
-*/
-private fn record_size(r: Record, time_delta: Int, offset_delta: Int) -> Int {
-  let hs = r.headers.len()
-  var size = 0
-  for step in 0..6 + 2 * hs {
-    var num = 0
-    if step == 1 {
-      num = time_delta
-    } else if step == 2 {
-      num = offset_delta
-    } else if step == 3 or step == 4 {
-      match if step == 3 { r.key } else { r.value } {
-        some(b) -> {
-          num = b.len()
-          size += num
-        }
-        none -> num = -1
-      }
-    } else if step == 5 {
-      num = hs
-    } else if step >= 6 {
-      let h = r.headers[(step - 6) / 2]
-      if step % 2 == 0 {
-        num = h.key.len()
-        size += num
-      } else {
-        match h.value {
-          some(b) -> {
-            num = b.len()
-            size += num
-          }
-          none -> num = -1
-        }
-      }
-    }
-    var u = (num << 1) ^ (num >> 63)
-    size += 1
-    while u >= 128 or u < 0 {
-      u = (u >> 7) & 144115188075855871
-      size += 1
-    }
+// How long a header is in a record.
+private fn header_size(h: Header) -> Int {
+  let name = wire.varint_size(h.key.len() << 1) + h.key.len()
+  match h.value {
+    some(v) -> name + wire.varint_size(v.len() << 1) + v.len()
+    none -> name + 1
   }
-  size
-}
-
-// How many bytes the varint of a record's length takes.
-private fn record_size_size(_r: Record, size: Int) -> Int {
-  var u = size << 1
-  var n = 1
-  while u >= 128 {
-    u = u >> 7
-    n += 1
-  }
-  n
 }
 
 // ================================================================ reading batches
@@ -2766,7 +2701,7 @@ private fn decode_batch(topic: String, partition: Int, b: Bytes, check_crc: Bool
   r.int8()
   r.uint32()
   let crc = r.n
-  if check_crc and snappy.crc32c(b.slice(21, b.len())) != crc {
+  if check_crc and gzip.crc32c(b.slice(21, b.len()), 0) != crc {
     return Invalid("kafka: a damaged batch at offset {base} in {topic}/{partition} (its CRC doesn't match)")
   }
   r.int16()
@@ -3033,6 +2968,10 @@ type Produced {
 enum Push {
   Add(r: Record, reply: Target)
   AddAll(records: List[Record], from: Int, reply: Channel[Numbered])
+
+  // Records for this topic are coming (a long list takes a while to hand
+  // over): what they need can be asked for already.
+  Soon(topic: String)
   // A request's answer: `request` numbers the batches the producer
   // kept (sending them back would copy every record again).
   Sent(request: Int, answer: Got!)
@@ -3044,106 +2983,395 @@ enum Push {
 }
 
 // Where a record's result goes: a channel of its own (`produce`,
-// `send`), or its place among a `produce_all`'s.
+// `send`), or with a `produce_all`'s.
 enum Target {
   Alone(ch: Channel[Produced!])
-  Among(ch: Channel[Numbered], call: Int, at: Int)
+  Among(ch: Channel[Numbered])
+}
 
-  // A failure, or a result for a record of its own.
-  fn tell(self, p: Produced!) {
-    match self {
-      Alone(ch) -> ch.send(p)
-      Among(ch, _call, at) -> ch.send(Numbered([at], p, [], []))
-    }
-  }
+// Records of a `produce_all` that came one after the other: the place of
+// the first, and how many.
+type Run {
+  at: Int
+  count: Int
 }
 
 /*
-  Results for records of one `produce_all` (number `call`), by their
-  places in it (`ats`): written, to `outcome`'s topic and partition, at
-  each one's offset and time; or each failed with `outcome`'s failure.
+  Results for records of one `produce_all`: all written, one after the
+  other from `outcome`'s offset (-1: not known), at each one's time (none:
+  all at `outcome`'s); or all failed with `outcome`'s failure.
 */
 type Numbered {
-  ats: List[Int]
+  runs: List[Run]
   outcome: Produced!
-  offsets: List[Int]
   times: List[Int]
 }
 
-// Records on their way to one partition, in one batch.
+/*
+  Records on their way to one partition, in one batch, encoded as they
+  came. Who waits for them: `replies`, each for the next `counts` records,
+  whose places in their `produce_all` (number `calls`, 0: none) start at
+  `places`.
+*/
 type Batch {
   topic: String
   partition: Int
-  records: List[Record]
-  replies: List[Target]
-  added: List[Int]
-  bytes: Int = 0
+  records: Written = Written()
+  times: List[Int] = []
+  replies: List[Target] = []
+  counts: List[Int] = []
+  calls: List[Int] = []
+  places: List[Int] = []
+
+  // With records of a `produce_all`: it doesn't linger.
+  pressed: Bool = false
+
+  // The last record's, so the next one is only counted when it follows.
+  call: Int = 0
+  place: Int = 0
+
+  // Full batches for the same partition, which go first.
+  before: List[Batch] = []
+  added: Int = 0
+  started: Int = 0
   sequence: Int = -1
   pid: Int = -1
   epoch: Int = -1
   tries: Int = 0
   not_before: Int = 0
-  started: Int = 0
+
+  fn size(self) -> Int {
+    BATCH_HEADER + self.records.data.len()
+  }
+
+  var fn add(self, r: Record, time_ms: Int, reply: Target, call: Int, place: Int) {
+    self.records.add(r, time_ms)
+    self.times.push(time_ms)
+    if call > 0 and call == self.call and place == self.place + 1 {
+      self.counts[self.counts.len() - 1] += 1
+    } else {
+      self.replies.push(reply)
+      self.counts.push(1)
+      self.calls.push(call)
+      self.places.push(place)
+    }
+    if call > 0 {
+      self.pressed = true
+    }
+    self.call = call
+    self.place = place
+  }
+
+  /*
+    The batch was written, from `offset` (-1: not known), at `log_time`
+    (-1: at each record's own time). A `produce_all`'s records get their
+    results together, as one message for each run of them.
+  */
+  fn written(self, offset: Int, log_time: Int) {
+    var first = 0
+    var i = 0
+    while i < self.replies.len() {
+      let base = if offset < 0 { -1 } else { offset + first }
+      match self.replies[i] {
+        Alone(ch) -> {
+          ch.send(Produced(self.topic, self.partition, base, if log_time >= 0 { log_time } else { self.times[first] }))
+          first += self.counts[i]
+          i += 1
+        }
+        Among(ch) -> {
+          var runs: List[Run] = []
+          let from = first
+          let call = self.calls[i]
+          while i < self.replies.len() and self.calls[i] == call {
+            runs.push(Run(self.places[i], self.counts[i]))
+            first += self.counts[i]
+            i += 1
+          }
+          ch.send(Numbered(runs, Produced(self.topic, self.partition, base, log_time), if log_time >= 0 { [] } else { self.times.slice(from, first) }))
+        }
+      }
+    }
+  }
+
+  /*
+    Every record of the batch fails: as timed out, with the failure that
+    stopped its request (its kind kept), or with the error code's kind.
+  */
+  fn failed(self, code: Int, message: String, cause: Error?, expired: Bool) {
+    let where_to = "{self.topic} partition {self.partition}"
+    for i in 0..self.replies.len() {
+      let reply = self.replies[i]
+      let run = Run(self.places[i], self.counts[i])
+      if expired {
+        let late: Produced! = Unavailable("kafka: a record for {where_to} wasn't written within the delivery timeout", {"timeout": "yes"})
+        tell(reply, run, late)
+        continue
+      }
+      match cause {
+        some(e) -> tell(reply, run, carry_produced(e))
+        none -> tell(reply, run, produced_failure(code, if message != "" { "{where_to}: {message}" } else { where_to }))
+      }
+    }
+  }
+}
+
+// A batch's header, before its records.
+let BATCH_HEADER = 61
+
+private fn tell(to: Target, run: Run, p: Produced!) {
+  match to {
+    Alone(ch) -> ch.send(p)
+    Among(ch) -> ch.send(Numbered([run], p, []))
+  }
+}
+
+// A topic records are going to: how many partitions it has, the one
+// records without a key go to for now (-1: none yet), and how many bytes
+// went there.
+type Going {
+  topic: String = ""
+  count: Int = 0
+  part: Int = -1
+  fill: Int = 0
 }
 
 /*
-  The producer process. Records wait per partition until their batch is
-  sent: at once (`linger` 0) while the partition has no batch on its
-  way, after `linger`, or when the batch is full. One batch per partition
-  is on its way at a time, so records keep their order through retries;
-  batches for different partitions led by the same broker travel in one
-  request.
+  Records taken in and waiting to be sent: the batch being filled for
+  each partition, and where the next record goes.
+*/
+type Gathering {
+  s: Settings
+  waiting: Map[String, Batch] = {}
+  topics: Map[String, Going] = {}
+
+  // Topics the brokers couldn't tell about, and why. They're asked again
+  // for the next records, not for each of a `produce_all`'s.
+  unknown: Map[String, Error] = {}
+  leaders: Map[String, Int] = {}
+  buffered: Int = 0
+
+  // The batch and the topic records are going to now, out of the Maps
+  // while they do.
+  cur: Batch = Batch(topic: "", partition: -1)
+  going: Going = Going()
+
+  // A `produce_all`'s records are coming in: its number, and whether it's
+  // time to look at what can be sent (a batch has just reached
+  // `early_bytes`, or the next records go to another partition).
+  call: Int = 0
+  ready: Bool = false
+
+  // A record, for the topic's partition that the partitioner says.
+  var fn add(self, c: Client, r: Record, reply: Target, place: Int, now: Int, wall: Int) {
+    if r.topic != self.going.topic or self.going.count == 0 {
+      self.turn_to(c, r, reply, place)
+      if self.going.count == 0 {
+        return // refused
+      }
+    }
+    var p = r.partition
+    if p >= self.going.count {
+      let bad: Produced! = Invalid("kafka: {r.topic} has {self.going.count} partitions, so there's no partition {p}")
+      tell(reply, Run(place, 1), bad)
+      return
+    }
+    if p < 0 {
+      if self.s.partitioner == "round-robin" {
+        p = (self.going.part + 1) % self.going.count
+        self.going.part = p
+      } else {
+        match r.key {
+          some(k) -> p = wire.key_partition(k, self.going.count)
+          none -> {
+            if self.going.part < 0 {
+              self.going.part = math.random_int(0, self.going.count - 1)
+            }
+            p = self.going.part
+          }
+        }
+      }
+    }
+
+    if p != self.cur.partition or r.topic != self.cur.topic {
+      self.put_batch_back()
+      let key = "{r.topic}/{p}"
+      self.cur = self.waiting[key] ?? Batch(topic: r.topic, partition: p, added: now, started: now)
+      self.waiting.remove(key)
+    }
+    var before = self.cur.size()
+    var filled = self.cur.records.count > 0 and before + size_of(r) > self.s.batch_bytes
+    if filled {
+      var next = Batch(topic: r.topic, partition: p, added: now, started: now, before: self.cur.before)
+      self.cur.before = []
+      next.before.push(self.cur)
+      self.cur = next
+      before = BATCH_HEADER
+    }
+
+    // A record without a time gets the time it was given, as Java's, so
+    // its result can say it.
+    self.cur.add(r, if r.timestamp > 0 { r.timestamp } else { wall }, reply, self.call, place)
+    self.buffered += 1
+    let after = self.cur.size()
+    if before < self.s.early_bytes and after >= self.s.early_bytes {
+      self.ready = true
+    }
+
+    /*
+      Sticky: after `sticky_bytes` (or a full batch) the next records go
+      to another partition, so partitions fill evenly, as franz-go's
+      UniformBytes partitioner does. A `produce_all`'s records stay for
+      `all_sticky_bytes`, and take the partitions in turn: each batch is
+      on its way while the next one fills.
+    */
+    if p == self.going.part and self.s.partitioner != "round-robin" {
+      self.going.fill += after - before
+      let enough = if self.call > 0 { self.s.all_sticky_bytes } else { self.s.sticky_bytes }
+      filled = filled or after >= self.s.batch_bytes or self.going.fill >= enough
+      if filled {
+        self.ready = true
+        self.going.part = if self.call > 0 { (p + 1) % self.going.count } else { other_partition(p, self.going.count) }
+        self.going.fill = 0
+      }
+    }
+  }
+
+  // The topic of the next record; if the brokers can't say what it is, the
+  // record fails and `going` has no partitions.
+  private var fn turn_to(self, c: Client, r: Record, reply: Target, place: Int) {
+    if self.going.topic != "" {
+      self.topics[self.going.topic] = self.going
+      self.going = Going()
+    }
+    if r.topic == "" {
+      let bad: Produced! = Invalid("kafka: a record needs a topic")
+      tell(reply, Run(place, 1), bad)
+      return
+    }
+    self.expect(c, r.topic)
+    match self.unknown[r.topic] {
+      some(e) -> tell(reply, Run(place, 1), carry_produced(e))
+      none -> self.going = self.topics[r.topic] ?? Going()
+    }
+  }
+
+  // Records for this topic are coming: it's learnt from the brokers, the
+  // first time.
+  var fn expect(self, c: Client, topic: String) {
+    if topic != "" and not self.topics.has(topic) and not self.unknown.has(topic) {
+      match learn_topic(c, topic) {
+        ok(t) -> self.learnt(c, t)
+        err(e) -> self.unknown[topic] = e
+      }
+    }
+  }
+
+  // A topic learnt: its partitions' leaders are connected to while the
+  // first records are packed.
+  private var fn learnt(self, c: Client, t: Topic) {
+    self.topics[t.name] = Going(topic: t.name, count: t.partitions.len())
+    var told: Map[Int, Bool] = {}
+    for p in t.partitions {
+      self.leaders["{t.name}/{p.index}"] = p.leader
+      if not told.has(p.leader) {
+        told[p.leader] = true
+        c.box.send(Ready(p.leader, PRODUCING))
+      }
+    }
+  }
+
+  // The batch being filled goes back where the bookkeeping looks.
+  private var fn put_batch_back(self) {
+    if self.cur.partition >= 0 {
+      self.waiting["{self.cur.topic}/{self.cur.partition}"] = self.cur
+      self.cur = none_batch()
+    }
+  }
+
+  // So does the topic: records are taken, now for what can be sent.
+  var fn put_back(self) {
+    self.put_batch_back()
+    if self.going.topic != "" {
+      self.topics[self.going.topic] = self.going
+      self.going = Going()
+    }
+  }
+
+  // The first batch of a partition was taken to be sent: the ones after
+  // it wait their turn, and records without a key go elsewhere.
+  var fn sent_first(self, key: String, now: Int) {
+    var b = self.waiting[key] ?? none_batch()
+    self.waiting.remove(key)
+    if b.before.len() > 0 {
+      b.before.remove_at(0)
+      b.started = now
+      self.waiting[key] = b
+    }
+    var g = self.topics[b.topic] ?? Going()
+    if g.part == b.partition and self.call == 0 and self.s.partitioner != "round-robin" {
+      g.part = other_partition(g.part, g.count)
+      self.topics[b.topic] = g
+    }
+  }
+}
+
+/*
+  The producer process. Records are encoded as they come and wait per
+  partition until their batch is sent: at once (`linger` 0) while the
+  partition has no batch on its way, after `linger`, or when the batch is
+  full. One batch per partition is on its way at a time, so records keep
+  their order through retries; batches for different partitions led by the
+  same broker travel in one request.
+
+  A `produce_all`'s records are taken in parts: a batch that reaches
+  `early_bytes` goes while the rest comes in.
 */
 private fn producer(c: Client) {
   let s = c.settings
-  var waiting: Map[String, Batch] = {}
+  var g = Gathering(s: s)
   var flying: Map[String, Bool] = {}
   var again: Map[String, Batch] = {}
   var sequences: Map[String, Int] = {}
-  var counts: Map[String, Int] = {}
-  var leaders: Map[String, Int] = {}
-  var sticky: Map[String, Int] = {}
-  var sticky_fill: Map[String, Int] = {}
   var on_their_way: Map[Int, List[Batch]] = {}
 
   // Produce requests on their way, per broker, and each one's broker.
   var requests_to: Map[Int, Int] = {}
   var request_leader: Map[Int, Int] = {}
   var next_request = 0
-  var forced = false
-
-  // What records are going to, while they keep going there: the batch
-  // (out of `waiting`, under `cur_key`; "" for none), the topic's
-  // partition count, and its sticky partition and how full it is.
-  var cur = none_batch()
-  var cur_key = ""
-  var last_topic = ""
-  var last_count = 0
-  var st_topic = ""
-  var st_part = 0
-  var st_fill = 0
-  var turns: Map[String, Int] = {}
   var flushers: List[Channel[Bool]] = []
-  var buffered = 0
   var pid = -1
   var epoch = -1
   var next_init = 0
   var asking_id = false
 
-  // The records of an AddAll, taken one at a time as if each came alone.
+  // The records of an AddAll being taken, and what came for after them:
+  // a flush or a stop must find them all counted.
   var all: List[Record] = []
   var all_at = 0
-  var all_to: Channel[Numbered] = channel()
-  var all_call = 0
   var all_from = 0
+  var all_to: Target = Among(channel())
+  var calls = 0
+  var later: Push? = none
+  var soon = false
+  var expecting = false
 
   while true {
-    // Nothing new is taken while an AddAll's records are: a flush or a
-    // stop after it must find them all counted.
     let taking_all = all_at < all.len()
-    let wake = if taking_all { 0 } else { next_wake(waiting, again, held(flying, leaders, requests_to, s), s, time.now_ms()) }
     var got: Push? = none
-    if not taking_all {
+    if taking_all {
+      if not waits(later) {
+        let came = c.out.receive_within(0).value()
+        if waits(came) {
+          later = came
+        } else {
+          got = came
+        }
+      }
+    } else if waits(later) {
+      got = later
+      later = none
+    } else {
+      let wake = next_wake(g.waiting, again, held(flying, g.leaders, requests_to, s), s, time.now_ms())
       got = if wake < 0 { c.out.receive() } else { c.out.receive_within(wake).value() }
     }
     let now = time.now_ms()
@@ -3156,18 +3384,11 @@ private fn producer(c: Client) {
     */
     var taken = 0
     while taken < s.max_buffered + 1 {
-      var msg_now = got
-      if all_at < all.len() {
-        msg_now = Add(all[all_at], Among(all_to, all_call, all_from + all_at))
-        all_at += 1
-        // produce_all waits for them all: once they're in, they go
-        // without lingering, as after a flush.
-        forced = all_at == all.len()
-      } else if taken > 0 {
-        msg_now = c.out.receive_within(0).value()
+      if taken > 0 {
+        got = if all_at < all.len() { none } else { c.out.receive_within(0).value() }
       }
       taken += 1
-      match msg_now {
+      match got {
         none -> break
         some(msg) -> {
           match msg {
@@ -3184,118 +3405,18 @@ private fn producer(c: Client) {
               }
             }
             AddAll(records, from, reply) -> {
-              all_call += 1
-              all_from = from
+              calls += 1
               all = records
               all_at = 0
-              all_to = reply
+              all_from = from
+              all_to = Among(reply)
+              expecting = false
             }
-            Add(r, reply) -> {
-              // Where it goes: the topic's partitions, then the partitioner.
-              if r.topic == "" {
-                let bad: Produced! = Invalid("kafka: a record needs a topic")
-                reply.tell(bad)
-                continue
-              }
-              var count = if r.topic == last_topic { last_count } else { counts[r.topic] ?? 0 }
-              if count == 0 {
-                match learn_topic(c, r.topic) {
-                  ok(t) -> {
-                    count = t.partitions.len()
-                    counts[r.topic] = count
-                    for p in t.partitions {
-                      leaders["{r.topic}/{p.index}"] = p.leader
-                    }
-                  }
-                  err(e) -> {
-                    reply.tell(carry_produced(e))
-                    continue
-                  }
-                }
-              }
-              last_topic = r.topic
-              last_count = count
-              var partition = r.partition
-              if partition >= count {
-                let bad: Produced! = Invalid("kafka: {r.topic} has {count} partitions, so there's no partition {partition}")
-                reply.tell(bad)
-                continue
-              }
-              if partition < 0 {
-                match r.key {
-                  some(k) -> {
-                    if s.partitioner != "round-robin" {
-                      partition = wire.key_partition(k, count)
-                    }
-                  }
-                  none -> {}
-                }
-              }
-              if partition < 0 {
-                if s.partitioner == "round-robin" {
-                  let turn = turns[r.topic] ?? 0
-                  partition = turn % count
-                  turns[r.topic] = turn + 1
-                } else {
-                  if r.topic != st_topic {
-                    if st_topic != "" {
-                      sticky[st_topic] = st_part
-                      sticky_fill[st_topic] = st_fill
-                    }
-                    st_topic = r.topic
-                    st_part = sticky[r.topic] ?? math.random_int(0, count - 1)
-                    st_fill = sticky_fill[r.topic] ?? 0
-                  }
-                  partition = st_part
-                }
-              }
-
-              /*
-                The batch it joins: kept out of `waiting` while records
-                keep coming to it (a batch the map still shares would be
-                copied whole at every record), and put back before the
-                batches are looked at.
-              */
-              if cur_key == "" or r.topic != cur.topic or partition != cur.partition {
-                if cur_key != "" {
-                  waiting[cur_key] = cur
-                }
-                cur_key = "{r.topic}/{partition}"
-                cur = waiting[cur_key] ?? Batch(topic: r.topic, partition: partition, records: [], replies: [], added: [], started: now)
-                waiting.remove(cur_key)
-              }
-
-              // A record without a time gets the time it was given, as
-              // Java's, so its result can say it.
-              var placed = r
-              placed.partition = partition
-              if placed.timestamp <= 0 {
-                placed.timestamp = wall
-              }
-              let size = size_of(placed)
-              cur.records.push(placed)
-              cur.replies.push(reply)
-              cur.added.push(now)
-              cur.bytes = cur.bytes + size
-              buffered += 1
-
-              // The producer id is asked for while records gather, as
-              // franz-go does, not once they're ready to go.
-              if s.idempotent and pid < 0 and not asking_id and now >= next_init {
-                asking_id = true
-                spawn ask_producer_id(c)
-              }
-
-              // Sticky: after `sticky_bytes` (or a full batch) the next
-              // records go to another partition, so partitions fill
-              // evenly, as franz-go's UniformBytes partitioner does.
-              if r.topic == st_topic and partition == st_part {
-                st_fill += size
-                if st_fill >= s.sticky_bytes or cur.bytes >= s.batch_bytes {
-                  st_part = other_partition(partition, count)
-                  st_fill = 0
-                }
-              }
+            Add(r, reply) -> g.add(c, r, reply, 0, now, wall)
+            Soon(topic) -> {
+              soon = true
+              expecting = true
+              g.expect(c, topic)
             }
             Sent(request, answer) -> {
               let batches = on_their_way[request] ?? []
@@ -3327,47 +3448,16 @@ private fn producer(c: Client) {
 
                 if result.error == 0 or result.error == 46 {
                   // Written (46: a retry of a batch already written).
-                  let base = if result.error == 0 { result.offset } else { -1 }
-                  // A produce_all's records get their results together,
-                  // as one message for each run of them.
-                  var run = -1
-                  var run_to: Channel[Numbered] = channel()
-                  var ats: List[Int] = []
-                  var offsets: List[Int] = []
-                  var times: List[Int] = []
-                  for i in 0..b.records.len() {
-                    let r = b.records[i]
-                    let t = if result.log_time >= 0 { result.log_time } else { r.timestamp }
-                    let offset = if base >= 0 { base + i } else { -1 }
-                    match b.replies[i] {
-                      Alone(ch) -> ch.send(Produced(b.topic, b.partition, offset, t))
-                      Among(ch, call, at) -> {
-                        if call != run and run >= 0 {
-                          run_to.send(Numbered(ats, Produced(b.topic, b.partition, -1, -1), offsets, times))
-                          ats = []
-                          offsets = []
-                          times = []
-                        }
-                        run = call
-                        run_to = ch
-                        ats.push(at)
-                        offsets.push(offset)
-                        times.push(t)
-                      }
-                    }
-                  }
-                  if run >= 0 {
-                    run_to.send(Numbered(ats, Produced(b.topic, b.partition, -1, -1), offsets, times))
-                  }
+                  b.written(if result.error == 0 { result.offset } else { -1 }, result.log_time)
                   if b.pid == pid and b.sequence >= 0 {
-                    sequences[key] = (b.sequence + b.records.len()) & 2147483647
+                    sequences[key] = (b.sequence + b.records.count) & 2147483647
                   }
-                  buffered -= b.records.len()
+                  g.buffered -= b.records.count
                   continue
                 }
 
                 let can_retry = (result.error == -2 and lost_retry) or result.error == -3 or retriable(result.error)
-                let expired = s.delivery_ms > 0 and now - b.added[0] >= s.delivery_ms
+                let expired = s.delivery_ms > 0 and now - b.added >= s.delivery_ms
                 if can_retry and not expired {
                   var later = b
                   later.tries = b.tries + 1
@@ -3381,8 +3471,8 @@ private fn producer(c: Client) {
 
                 // A failure for good. Idempotence can't go on from a gap in
                 // the sequence: a new producer id starts the numbering again.
-                fail_batch(b, result.error, result.message, if result.error == -2 { cause } else { none }, expired)
-                buffered -= b.records.len()
+                b.failed(result.error, result.message, if result.error == -2 { cause } else { none }, expired)
+                g.buffered -= b.records.count
                 if s.idempotent and (result.error == 45 or result.error == 59 or result.error == 47 or b.sequence >= 0) {
                   pid = -1
                   sequences = {}
@@ -3394,7 +3484,7 @@ private fn producer(c: Client) {
                 match learn_topic_fresh(c, name) {
                   ok(t) -> {
                     for p in t.partitions {
-                      leaders["{name}/{p.index}"] = p.leader
+                      g.leaders["{name}/{p.index}"] = p.leader
                     }
                   }
                   err(_e) -> {}
@@ -3406,51 +3496,58 @@ private fn producer(c: Client) {
       }
     }
 
-    // The batch and sticky partition being filled go back where the
-    // bookkeeping looks.
-    if cur_key != "" {
-      waiting[cur_key] = cur
-      cur_key = ""
-      cur = none_batch()
+    // A producer id first, for idempotent writes (again after a failure):
+    // it comes while the first records are packed.
+    if s.idempotent and pid < 0 and not asking_id and (g.buffered > 0 or all_at < all.len() or soon) and now >= next_init {
+      asking_id = true
+      spawn ask_producer_id(c)
     }
-    if st_topic != "" {
-      sticky[st_topic] = st_part
-      sticky_fill[st_topic] = st_fill
-      st_topic = ""
+
+    soon = false
+
+    // A produce_all's records, until a batch is worth sending. Once
+    // they're all in, they go without lingering.
+    if all_at < all.len() {
+      g.call = calls
+      g.ready = false
+      while all_at < all.len() and not g.ready {
+        g.add(c, all[all_at], all_to, all_from + all_at, now, wall)
+        all_at += 1
+      }
+      g.call = 0
     }
+    let more = all_at < all.len()
+    g.put_back()
 
     // Records past the delivery time limit fail without being sent.
     let after = time.now_ms()
     if s.delivery_ms > 0 {
-      for key in waiting.keys() {
-        let b = waiting[key] ?? Batch(topic: "", partition: 0, records: [], replies: [], added: [])
-        if b.records.len() > 0 and after - b.added[0] >= s.delivery_ms and not (flying[key] ?? false) {
-          fail_batch(b, -4, "", none, true)
-          buffered -= b.records.len()
-          waiting.remove(key)
+      for key in g.waiting.keys() {
+        let b = g.waiting[key] ?? none_batch()
+        if after - oldest(b).added >= s.delivery_ms and not (flying[key] ?? false) {
+          for late in b.before {
+            late.failed(-4, "", none, true)
+            g.buffered -= late.records.count
+          }
+          b.failed(-4, "", none, true)
+          g.buffered -= b.records.count
+          g.waiting.remove(key)
         }
       }
-    }
-
-    // A producer id first, for idempotent writes (again after a failure).
-    if s.idempotent and pid < 0 and not asking_id and (waiting.len() > 0 or again.len() > 0) and after >= next_init {
-      asking_id = true
-      spawn ask_producer_id(c)
     }
 
     // What can go now, by leader.
     if not s.idempotent or pid >= 0 {
       var by_leader: Map[Int, List[Batch]] = {}
-      let forcing = flushers.len() > 0 or forced
-      forced = false
+      let forcing = flushers.len() > 0
 
       // A broker with `max_in_flight` requests on their way gets no more
       // until one is answered.
       for key in again.keys() {
-        if (requests_to[leaders[key] ?? -1] ?? 0) >= s.in_flight {
+        if (requests_to[g.leaders[key] ?? -1] ?? 0) >= s.in_flight {
           continue
         }
-        let b = again[key] ?? Batch(topic: "", partition: 0, records: [], replies: [], added: [])
+        let b = again[key] ?? none_batch()
         if b.not_before <= after and not (flying[key] ?? false) {
           var resend = b
           if b.pid != pid {
@@ -3459,7 +3556,7 @@ private fn producer(c: Client) {
             resend.epoch = epoch
             resend.sequence = if s.idempotent { sequences[key] ?? 0 } else { -1 }
           }
-          let leader = leaders[key] ?? -1
+          let leader = g.leaders[key] ?? -1
           var list = by_leader[leader] ?? []
           list.push(resend)
           by_leader[leader] = list
@@ -3468,31 +3565,20 @@ private fn producer(c: Client) {
         }
       }
 
-      for key in ready_to_go(waiting, flying, again, leaders, s, forcing, after) {
-        if (requests_to[leaders[key] ?? -1] ?? 0) >= s.in_flight {
+      for key in ready_to_go(g, flying, again, forcing, more, after) {
+        if (requests_to[g.leaders[key] ?? -1] ?? 0) >= s.in_flight {
           continue
         }
-        let b = waiting[key] ?? none_batch()
-        let parts = split_batch(b, s.batch_bytes)
-        var first = parts[0]
+        var first = oldest(g.waiting[key] ?? none_batch())
         first.pid = pid
         first.epoch = epoch
         first.sequence = if s.idempotent { sequences[key] ?? 0 } else { -1 }
-        let leader = leaders[key] ?? -1
+        let leader = g.leaders[key] ?? -1
         var list = by_leader[leader] ?? []
         list.push(first)
         by_leader[leader] = list
         flying[key] = true
-        if parts.len() > 1 {
-          var rest = parts[1]
-          rest.started = after
-          waiting[key] = rest
-        } else {
-          waiting.remove(key)
-        }
-        if (sticky[b.topic] ?? -1) == b.partition {
-          sticky[b.topic] = other_partition(b.partition, counts[b.topic] ?? 1)
-        }
+        g.sent_first(key, after)
       }
 
       for leader in by_leader.keys() {
@@ -3505,21 +3591,29 @@ private fn producer(c: Client) {
         // Each batch to an encoder of its own, without the replies
         // (the producer keeps them); the sender gets only where each goes.
         let encoded: Channel[Encoded] = channel()
-        let wall_now = time.now().unix_ms()
         var topics: List[String] = []
         var partitions: List[Int] = []
         for i in 0..batches.len() {
           let b = batches[i]
           topics.push(b.topic)
           partitions.push(b.partition)
-          let light = Batch(topic: b.topic, partition: b.partition, records: b.records, replies: [], added: [], pid: b.pid, epoch: b.epoch, sequence: b.sequence)
-          spawn encode_one(light, i, s, wall_now, encoded)
+          spawn encode_one(b.records, Idempotence(b.pid, b.epoch, b.sequence), i, s.compression, s.compression_level, encoded)
         }
         spawn send_batches(c, leader, next_request, topics, partitions, encoded)
       }
     }
 
-    if flushers.len() > 0 and buffered == 0 and all_at >= all.len() {
+    // Done with the produce_all's list: let go once its records are sent,
+    // as that takes a while for a long one.
+    if not more and all_at > 0 {
+      all = []
+      all_at = 0
+    }
+    if not more and not expecting {
+      g.unknown = {}
+    }
+
+    if flushers.len() > 0 and g.buffered == 0 {
       for f in flushers {
         f.send(true)
       }
@@ -3528,17 +3622,26 @@ private fn producer(c: Client) {
   }
 }
 
+// While a produce_all's records are taken: a broker's answer is looked at
+// right away, anything asked for meanwhile waits for the last of them.
+private fn waits(p: Push?) -> Bool {
+  match p {
+    some(msg) -> match msg {
+      Sent(_r, _a) -> false
+      Identified(_ids) -> false
+      _ -> true
+    }
+    none -> false
+  }
+}
+
 // After `close`: records are refused, flushes answered at once.
 private fn closed_producer(c: Client) {
   for msg in c.out {
     match msg {
-      Add(_r, reply) -> reply.tell(closed_produced())
+      Add(_r, reply) -> tell(reply, Run(0, 1), closed_produced())
       AddAll(records, from, reply) -> {
-        var ats: List[Int] = []
-        for i in 0..records.len() {
-          ats.push(from + i)
-        }
-        reply.send(Numbered(ats, closed_produced(), [], []))
+        reply.send(Numbered([Run(from, records.len())], closed_produced(), []))
       }
       Flush(done) -> done.send(true)
       _ -> {}
@@ -3562,25 +3665,29 @@ type PartitionResult {
   The partitions whose batch can go now: records waiting, none on their
   way or to retry, and lingered enough; then, as franz-go does, every
   other batch waiting for the same broker rides along in that request.
-  Apart from the producer's loop because a `continue` keeps the batch it
-  looked at shared until the loop runs again, and the next record added
-  would copy it whole.
+  While `more` of a produce_all comes in, only batches of `early_bytes`.
 */
-private fn ready_to_go(waiting: Map[String, Batch], flying: Map[String, Bool], again: Map[String, Batch], leaders: Map[String, Int], s: Settings, forcing: Bool, after: Int) -> List[String] {
+private fn ready_to_go(g: Gathering, flying: Map[String, Bool], again: Map[String, Batch], forcing: Bool, more: Bool, after: Int) -> List[String] {
+  let s = g.s
   var can: List[String] = []
   var going: Map[Int, Bool] = {}
-  for key in waiting.keys() {
-    let b = waiting[key] ?? none_batch()
-    if b.records.len() > 0 and not (flying[key] ?? false) and (again[key] ?? none_batch()).records.len() == 0 {
-      can.push(key)
-      if s.linger == 0 or forcing or b.bytes >= s.batch_bytes or after - b.started >= s.linger {
-        going[leaders[key] ?? -1] = true
-      }
+  for key in g.waiting.keys() {
+    let b = g.waiting[key] ?? none_batch()
+    if (flying[key] ?? false) or again.has(key) {
+      continue
+    }
+    let full = b.before.len() > 0 or b.size() >= s.batch_bytes or more and b.size() >= s.early_bytes
+    if more and not full {
+      continue
+    }
+    can.push(key)
+    if full or s.linger == 0 or forcing or b.pressed or after - b.started >= s.linger {
+      going[g.leaders[key] ?? -1] = true
     }
   }
   var out: List[String] = []
   for key in can {
-    if going.has(leaders[key] ?? -1) {
+    if going.has(g.leaders[key] ?? -1) {
       out.push(key)
     }
   }
@@ -3588,7 +3695,12 @@ private fn ready_to_go(waiting: Map[String, Batch], flying: Map[String, Bool], a
 }
 
 private fn none_batch() -> Batch {
-  Batch(topic: "", partition: 0, records: [], replies: [], added: [])
+  Batch(topic: "", partition: -1)
+}
+
+// The batch of a partition that goes first.
+private fn oldest(b: Batch) -> Batch {
+  b.before.first() ?? b
 }
 
 // How long to wait before the next try: doubling, up to the limit.
@@ -3614,12 +3726,9 @@ private fn next_wake(waiting: Map[String, Batch], again: Map[String, Batch], hel
   var wake = -1
   for key in waiting.keys() {
     let b = waiting[key] ?? none_batch()
-    if b.records.len() == 0 {
-      continue
-    }
     var due = if held.has(key) { -1 } else { b.started + s.linger }
     if s.delivery_ms > 0 {
-      let expires = b.added[0] + s.delivery_ms
+      let expires = oldest(b).added + s.delivery_ms
       due = if due < 0 { expires } else { earliest(due, expires) }
     }
     if due >= 0 {
@@ -3680,50 +3789,6 @@ private fn size_of(r: Record) -> Int {
     }
   }
   n
-}
-
-// A batch cut where it reaches `max` bytes (at least one record goes).
-private fn split_batch(b: Batch, max: Int) -> List[Batch] {
-  if b.bytes <= max {
-    return [b]
-  }
-  var first = Batch(topic: b.topic, partition: b.partition, records: [], replies: [], added: [], started: b.started)
-  var rest = Batch(topic: b.topic, partition: b.partition, records: [], replies: [], added: [], started: b.started)
-  for i in 0..b.records.len() {
-    let r = b.records[i]
-    let size = size_of(r)
-    if rest.records.len() == 0 and (first.records.len() == 0 or first.bytes + size <= max) {
-      first.records.push(r)
-      first.replies.push(b.replies[i])
-      first.added.push(b.added[i])
-      first.bytes = first.bytes + size
-    } else {
-      rest.records.push(r)
-      rest.replies.push(b.replies[i])
-      rest.added.push(b.added[i])
-      rest.bytes = rest.bytes + size
-    }
-  }
-  [first, rest]
-}
-
-/*
-  Every record of a batch fails: as timed out, with the failure that
-  stopped its request (its kind kept), or with the error code's kind.
-*/
-private fn fail_batch(b: Batch, code: Int, message: String, cause: Error?, expired: Bool) {
-  let where_to = "{b.topic} partition {b.partition}"
-  for reply in b.replies {
-    if expired {
-      let late: Produced! = Unavailable("kafka: a record for {where_to} wasn't written within the delivery timeout", {"timeout": "yes"})
-      reply.tell(late)
-      continue
-    }
-    match cause {
-      some(e) -> reply.tell(carry_produced(e))
-      none -> reply.tell(produced_failure(code, if message != "" { "{where_to}: {message}" } else { where_to }))
-    }
-  }
 }
 
 private fn produced_failure(code: Int, what: String) -> Produced! {
@@ -3831,10 +3896,10 @@ type Encoded {
   data: Bytes
 }
 
-// An encoder process: one batch's bytes, so batches are encoded on as
-// many cores as there are.
-private fn encode_one(b: Batch, at: Int, s: Settings, now: Int, done: Channel[Encoded]) {
-  done.send(Encoded(at, encode_batch(b.records, Idempotence(b.pid, b.epoch, b.sequence), s.compression, s.compression_level, now)))
+// An encoder process: one batch's bytes, so batches are packed on as many
+// cores as there are.
+private fn encode_one(records: Written, p: Idempotence, at: Int, codec: String, level: Int, done: Channel[Encoded]) {
+  done.send(Encoded(at, records.batch(p, codec, level)))
 }
 
 /*

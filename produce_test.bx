@@ -202,6 +202,50 @@ fn test_sticky_moves_on_after_sticky_bytes() -> ! {
   c.close()
 }
 
+fn test_a_big_produce_all_leaves_in_parts() -> ! {
+  // Batches of a kilobyte or more go while the rest is being packed;
+  // what was asked for meanwhile waits until every record is in.
+  let c = kafka.connect(kafka.brokers([BROKER]).send_early_after_bytes(1_000).sticky_after_bytes(1_000))?
+  let name = make_topic(c, 3)?
+  var records: List[kafka.Record] = []
+  for i in 0..5_000 {
+    records.push(kafka.record(name, if i % 5 == 0 { "client {i % 7}" } else { "" }, "colis {i} pour Montréal").with_header("n", "{i}"))
+  }
+  let one: Channel[kafka.Produced!] = channel(1)
+  let flushed: Channel[Bool] = channel()
+  spawn meanwhile(c, name, one, flushed)
+  let results = c.produce_all(records)
+  assert_eq(results.len(), 5_000)
+
+  // Every record is where its result says, and nowhere else.
+  var where_is: Map[String, String] = {}
+  for i in 0..results.len() {
+    let p = results[i]?
+    let key = "{p.partition}/{p.offset}"
+    assert(not where_is.has(key), "two records at {key}")
+    where_is[key] = "colis {i} pour Montréal {i}"
+  }
+  let alone: kafka.Produced! = one.receive() ?? Unavailable("no result")
+  let last = alone?
+  where_is["{last.partition}/{last.offset}"] = "one more "
+  let back = read_all(c, name, 5_001)?
+  assert_eq(back.len(), 5_001)
+  for r in back {
+    let value = (r.value ?? "".to_bytes()).to_string() ?? ""
+    let mark = r.header("n") ?? "".to_bytes()
+    assert_eq("{value} {mark.to_string() ?? ""}", where_is["{r.partition}/{r.offset}"] ?? "nothing")
+  }
+  assert_eq(flushed.receive() ?? false, true)
+  c.close()
+}
+
+fn meanwhile(c: kafka.Client, name: String, one: Channel[kafka.Produced!], flushed: Channel[Bool]) {
+  time.sleep(3)
+  c.send(kafka.record(name, "", "one more"), one)
+  c.flush()
+  flushed.send(true)
+}
+
 // ================================================================ many records
 
 fn test_produce_all_to_several_topics() -> ! {
@@ -218,6 +262,85 @@ fn test_produce_all_to_several_topics() -> ! {
   }
   assert_eq(read_all(c, montreal, 20)?.len(), 20)
   assert_eq(read_all(c, quebec, 20)?.len(), 20)
+  c.close()
+}
+
+fn test_a_flush_waits_for_the_records_before_it() -> ! {
+  // Asked for while a long list is being packed: it answers once all of
+  // the list is written.
+  let c = kafka.connect(kafka.brokers([BROKER]).send_early_after_bytes(1_000).sticky_after_bytes(1_000))?
+  let name = make_topic(c, 3)?
+  var records: List[kafka.Record] = []
+  for i in 0..2_000 {
+    records.push(kafka.record(name, "", "colis {i} pour Montréal"))
+  }
+  let reply: Channel[kafka.Numbered] = channel(2_000)
+  let done: Channel[Bool] = channel(1)
+  c.out.send(kafka.AddAll(records, 0, reply))
+  c.out.send(kafka.Flush(done))
+  assert_eq(done.receive() ?? false, true)
+  var written = 0
+  while written < 2_000 {
+    match reply.receive_within(0).value() {
+      some(n) -> written += n.times.len()
+      none -> assert(false, "flushed with {written} of 2,000 written")
+    }
+  }
+  c.close()
+}
+
+fn test_only_answers_are_looked_at_while_records_come() {
+  let lost: kafka.Got! = Unavailable("gone")
+  assert(not kafka.waits(none))
+  assert(not kafka.waits(kafka.Sent(1, lost)))
+  assert(not kafka.waits(kafka.Identified([])))
+  assert(kafka.waits(kafka.Stop))
+}
+
+fn test_records_gather_by_topic_and_partition() -> ! {
+  // The producer's bookkeeping by itself: nothing is sent.
+  let c = kafka.connect(kafka.brokers([BROKER]).batch_max_bytes(400).sticky_after_bytes(300))?
+  let montreal = make_topic(c, 3)?
+  let quebec = make_topic(c, 3)?
+  let reply: Channel[kafka.Numbered] = channel(100)
+  var g = kafka.Gathering(s: c.settings)
+  g.call = 1
+  var bytes = 0
+  for i in 0..2 {
+    let r = kafka.record(montreal, "", "colis {i}")
+    g.add(c, r, kafka.Among(reply), i, 0, 1)
+    assert_eq(g.going.topic, montreal)
+    bytes += g.going.fill
+  }
+  assert(bytes > 0)
+
+  // To another topic and back: where the first one was is remembered.
+  let was = g.going
+  g.add(c, kafka.record(quebec, "", "colis 2"), kafka.Among(reply), 2, 0, 1)
+  assert_eq(g.going.topic, quebec)
+  g.add(c, kafka.record(montreal, "", "colis 3"), kafka.Among(reply), 3, 0, 1)
+  assert_eq(g.going.part, was.part)
+  assert(g.going.fill > was.fill)
+  assert(g.cur.places == [0, 3])
+  assert(g.cur.counts == [2, 1])
+
+  // A `produce_all`'s records take the partitions in turn.
+  var used: Map[Int, Bool] = {}
+  for i in 4..60 {
+    g.add(c, kafka.record(montreal, "", "colis numéro {i} pour Montréal"), kafka.Among(reply), i, 0, 1)
+    used[g.cur.partition] = true
+  }
+  assert_eq(used.len(), 3)
+  g.put_back()
+  assert_eq(g.buffered, 60)
+
+  // While more is coming, the topic with one record waits; the full
+  // batches go. Once all are in, everything does.
+  let none_yet: Map[String, Bool] = {}
+  let no_retries: Map[String, kafka.Batch] = {}
+  assert_eq(kafka.ready_to_go(g, none_yet, no_retries, false, true, 0).len(), 3)
+  assert_eq(kafka.ready_to_go(g, none_yet, no_retries, false, false, 0).len(), 4)
+  assert_eq(kafka.no_body(1).len(), 0)
   c.close()
 }
 

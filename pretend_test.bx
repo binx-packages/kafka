@@ -17,6 +17,7 @@
 
 import base64
 import crypto
+import gzip
 import kafka
 import net
 import time
@@ -948,6 +949,25 @@ fn test_records_expire_waiting_for_a_producer_id() -> ! {
   c.close()
 }
 
+fn test_full_batches_expire_with_the_one_after_them() -> ! {
+  // More than one batch for the partition, and never a producer id.
+  pretend(21299, producing(21299, capped(AT_7), fn(_q: Req) -> Reply {
+    Answer(producer_id_answer(49, -1))
+  }, nothing))
+  let c = kafka.connect(at(21299).retry(0, 10, 10).delivery_timeout(300).batch_max_bytes(300))?
+  var records: List[kafka.Record] = []
+  for i in 0..20 {
+    records.push(kafka.record("deliveries", "", "colis {i} pour Montréal").to_partition(0))
+  }
+  let results = c.produce_all(records)
+  assert_eq(results.len(), 20)
+  for r in results {
+    let message = produced(r)
+    assert(message.contains("wasn't written within the delivery timeout"), message)
+  }
+  c.close()
+}
+
 fn test_records_expire_while_retried() -> ! {
   pretend(21136, producing(21136, capped(AT_7), ids, fn(q: Req) -> Reply {
     Answer(produce_answer(q, 7, -1, ""))
@@ -1118,6 +1138,21 @@ fn test_topics_just_made_missing_or_refused() -> ! {
   assert_eq(produced(c.produce(kafka.record("new", "", "colis"))), "ok 0@0")
   assert(produced(c.produce(kafka.record("secret", "", "colis"))).starts_with("Forbidden"))
   assert(produced(c.produce(kafka.record("gone", "", "colis"))).starts_with("NotFound: kafka: topic gone: UNKNOWN_TOPIC_OR_PARTITION"))
+
+  // Many records for it together: asked about once (with its retries),
+  // not once for each; the others are written.
+  var many: List[kafka.Record] = []
+  for i in 0..200 {
+    many.push(kafka.record(if i == 150 { "deliveries" } else { "gone" }, "", "colis {i}"))
+  }
+  let start = time.now_ms()
+  let results = c.produce_all(many)
+  assert(time.now_ms() - start < 5_000, "200 records for a topic that isn't there took {time.now_ms() - start} ms")
+  for i in 0..results.len() {
+    let said = produced(results[i])
+    assert_eq(said.starts_with("NotFound: kafka: topic gone"), i != 150)
+  }
+  assert_eq(c.produce_all([]).len(), 0)
   c.close()
 }
 
@@ -1738,7 +1773,7 @@ fn batch_holding(base: Int, value: String, more: Bool) -> Bytes {
   if more {
     xs[60] = 2
     let plain = Bytes.from_list(xs) ?? b
-    let crc = wire.crc32c(plain, 21, plain.len())
+    let crc = gzip.crc32c(plain.slice(21, plain.len()), 0)
     for i in 0..4 {
       xs[17 + i] = (crc >> (8 * (3 - i))) & 255
     }

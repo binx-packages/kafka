@@ -113,7 +113,8 @@ kafka.oauth_bearer(token)
 | `compress(codec, level)` | `none`, `gzip`, `snappy`, `lz4`, `zstd`, with a level (0: the codec's default). | `none` |
 | `delivery_timeout(ms)` | How long a record may take to be written, retries included. 0: no limit. | 120000 |
 | `partition_by(how)` | `sticky`, `hash` or `round-robin` (see [Producing](#producing)). | `sticky` |
-| `sticky_after_bytes(n)` | Sticky: how many bytes go to one partition before records move to another (franz-go's UniformBytes partitioner). | 65536 |
+| `sticky_after_bytes(n)` | Sticky: how many bytes go to one partition before records move to another (franz-go's UniformBytes partitioner). A `produce_all`'s records are all there already, so they stay for 128 KB unless you set this. | 65536 |
+| `send_early_after_bytes(n)` | `produce_all`: how many bytes of a partition are worth sending while the rest of the records are still being packed. | 131072 |
 | `fetch(max_wait_ms, min_bytes, max_bytes, partition_bytes)` | How long a fetch waits for `min_bytes`, and the most it brings back, in all and per partition. | 5000, 1, 50000000, 1000000 |
 | `only_committed()` | Only records of committed transactions (read-committed). | off |
 | `reset_offset(where)` | Where a partition without a committed offset starts: `start` or `end`. | `start` |
@@ -362,15 +363,15 @@ match client.produce(r) {
 
 | 20,000 records | BinX default | BinX tuned | franz-go default | franz-go tuned |
 |---|---|---|---|---|
-| produce (acks all, idempotent) | 26 | 25 to 33 | 23 | 16 |
-| consume (3 partitions, from the start) | 7.4 | 7.1 | 7.2 | 7.4 |
+| produce (acks all, idempotent) | **14.3** | **15.1** | 20.1 | 16.2 |
+| consume (3 partitions, from the start) | **7.5** | **7.5** | 9.1 | 8.8 |
 
-Medians of 5 interleaved runs of 20 calls each (December 2026). BinX's tuned produce swings between about 24 and 33 ms from run to run, and so does its default, with the machine's load: `produce_all` never lingers, so the tuned settings only change the build.
+Medians of 5 interleaved runs (December 2026). BinX's default and tuned runs differ by less than they vary: `produce_all` never lingers, so the tuned settings change little.
 
 - **Default**: `binx bench`, and both clients with their default settings.
 - **Tuned**: BinX built with `--unchecked` (no overflow or bounds checks: `binx bench --unchecked`). The produce settings are `linger_ms(5)` and `max_buffered_records(40000)` (franz-go: `ProducerLinger(5ms)`, `MaxBufferedRecords(40000)`); the consume setting is a 10 MB `partition_bytes` (franz-go: `FetchMaxPartitionBytes(10MB)`).
 
-Consuming ties franz-go. Producing is within 10% of franz-go's default and about 1.5 times its tuned run: of BinX's 12 ms of CPU a call, half goes to allocating, copying and freeing (records copied into the producer, batches into the encoders, `List[Int]` turned into `Bytes`), and 1 ms to the CRC32C, computed in software (slicing-by-8) where Go uses the CPU's CRC instruction.
+Where producing's time goes: about 1 ms to connect, 3.5 ms to pack the 20,000 records, and the rest is the broker's. `produce_all` doesn't wait for the packing: a partition's first 128 KB (`send_early_after_bytes`) are on their way while the rest is packed, and the connection and the producer id are asked for while the list is handed over. The checksum (CRC32C) uses the processor's own instructions.
 
 ## Compatibility
 
