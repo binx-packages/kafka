@@ -12,7 +12,7 @@ import kafka
 fn main() -> ! {
   let client = kafka.connect(kafka.brokers(["127.0.0.1:9092"]))?
 
-  let done = client.produce(kafka.record("deliveries", "montreal-1", "{\"to\": \"Quebec\"}"))?
+  let done = client.produce(kafka.record("deliveries", "montreal-1", '{"to": "Quebec"}'))?
   print("written to {done.topic}/{done.partition} at {done.offset}")
 
   let dispatch = kafka.join_group(client, "dispatch", ["deliveries"])?
@@ -196,7 +196,7 @@ Compression (`compress("zstd", 0)`) is per batch. The codecs come from the [gzip
 ## Records
 
 ```
-let r = kafka.record("deliveries", "montreal-1", "{\"to\": \"Quebec\"}")
+let r = kafka.record("deliveries", "montreal-1", '{"to": "Quebec"}')
   .with_header("depot", "montreal-est")
   .to_partition(2)
   .at(1_797_000_000_000)                  // Unix milliseconds; 0: when it's produced
